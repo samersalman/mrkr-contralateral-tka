@@ -12,7 +12,9 @@ abstract: >-
   Analysis pipeline for a study predicting contralateral knee arthroplasty
   within five years from the preoperative radiograph of the contralateral
   knee, using the Emory Knee Radiograph (MRKR) dataset. Contains code and
-  aggregate results only; no patient-level data is included or redistributed.
+  aggregate results only, apart from the predicted risks of the four
+  de-identified example cases shown in Figure 2 of the article; no other
+  patient-level data is included or redistributed.
 keywords:
   - total knee arthroplasty
   - osteoarthritis
