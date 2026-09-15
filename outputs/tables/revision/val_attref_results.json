@@ -1,0 +1,203 @@
+{
+  "module": "eval_models",
+  "generated_utc": "2026-09-15T04:48:10Z",
+  "test_split": "SEALED, never loaded. The split != 'test' predicate is pushed into the Parquet reader and every arm's patient set is asserted to be a subset of the validation roster; the sealed read path is not implemented in src/eval_models.py.",
+  "cohort": {
+    "n_val": 371,
+    "n_val_events": 54
+  },
+  "horizons_days": [
+    365,
+    730,
+    1825
+  ],
+  "bootstrap": {
+    "n": 2000,
+    "seed": 20250720,
+    "note": "one patient-level resample per replicate, shared across arms"
+  },
+  "recalibration": {
+    "m0": {
+      "fitted_on": "not applicable",
+      "per_horizon": false,
+      "note": "frozen penalized Cox comparator replayed from JSON; the published risks are used unchanged"
+    },
+    "m1": {
+      "fitted_on": "not applicable",
+      "per_horizon": false,
+      "note": "frozen penalized Cox comparator replayed from JSON; the published risks are used unchanged"
+    },
+    "m3_image": {
+      "fitted_on": "val",
+      "per_horizon": true,
+      "form": "cloglog(P) = intercept + slope * cloglog(p_hat)",
+      "frozen_by": "src/train_model.py",
+      "params": {
+        "365.0": {
+          "intercept": 0.14631768930059635,
+          "slope": 1.0907731359753785,
+          "note": "",
+          "n_cases": 34,
+          "n_controls": 260
+        },
+        "730.0": {
+          "intercept": 0.2619578543650507,
+          "slope": 1.0441927976843015,
+          "note": "",
+          "n_cases": 46,
+          "n_controls": 194
+        },
+        "1825.0": {
+          "intercept": 0.38414599710969827,
+          "slope": 1.737235526679047,
+          "note": "",
+          "n_cases": 54,
+          "n_controls": 91
+        }
+      }
+    },
+    "m4_fusion": {
+      "fitted_on": "val",
+      "per_horizon": true,
+      "form": "cloglog(P) = intercept + slope * cloglog(p_hat)",
+      "frozen_by": "src/train_model.py",
+      "params": {
+        "365.0": {
+          "intercept": 0.21725110768051306,
+          "slope": 1.3260744883031923,
+          "note": "",
+          "n_cases": 34,
+          "n_controls": 260
+        },
+        "730.0": {
+          "intercept": 0.27644575185623366,
+          "slope": 1.1295167415124392,
+          "note": "",
+          "n_cases": 46,
+          "n_controls": 194
+        },
+        "1825.0": {
+          "intercept": 0.34694576300108154,
+          "slope": 1.638339890294309,
+          "note": "",
+          "n_cases": 54,
+          "n_controls": 91
+        }
+      }
+    }
+  },
+  "arms_scored": [
+    "m0",
+    "m1",
+    "m3_image",
+    "m4_fusion"
+  ],
+  "arms_not_scored": [],
+  "primary_contrast": {
+    "model": "m4_fusion",
+    "reference": "m0",
+    "horizon_days": 1825
+  },
+  "comparison_families": {
+    "modality": [
+      [
+        "m3_image",
+        "m0"
+      ],
+      [
+        "m4_fusion",
+        "m3_image"
+      ],
+      [
+        "m0d_clinical",
+        "m0"
+      ],
+      [
+        "m4_fusion",
+        "m0d_clinical"
+      ]
+    ],
+    "views": [
+      [
+        "m4_fusion",
+        "m4_frontal"
+      ],
+      [
+        "m3_image",
+        "m2_frontal"
+      ]
+    ],
+    "robustness": [
+      [
+        "m2_frontal",
+        "r1_densenet_frontal"
+      ]
+    ]
+  },
+  "fdr": {
+    "method": "bh",
+    "applied": "within each declared family separately, never pooled"
+  },
+  "censoring": {
+    "source": "m0_clinical_model.json censoring_km_train",
+    "note": "shared by every arm so the IPCW weights are identical"
+  },
+  "subgroups": {
+    "arm": "m4_fusion",
+    "metric": "auc",
+    "horizon_days": 1825,
+    "suppress_below_events": 50
+  },
+  "convergence": {
+    "min_train_nll_drop": 0.001,
+    "max_val_overfit_gap": 0.1,
+    "flagged": {
+      "m2_frontal": {
+        "status": "severe_overfit",
+        "train_nll_drop": 0.23849488317608927,
+        "val_overfit_gap": 0.15659120998090945,
+        "reason": "validation NLL ends 0.157 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"
+      },
+      "m3_image": {
+        "status": "severe_overfit",
+        "train_nll_drop": 0.26237689109781115,
+        "val_overfit_gap": 0.36010330102046684,
+        "reason": "validation NLL ends 0.360 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"
+      },
+      "m4_frontal": {
+        "status": "severe_overfit",
+        "train_nll_drop": 0.23455516171725269,
+        "val_overfit_gap": 0.18785196970687582,
+        "reason": "validation NLL ends 0.188 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"
+      },
+      "m4_fusion": {
+        "status": "severe_overfit",
+        "train_nll_drop": 0.28126768829698473,
+        "val_overfit_gap": 0.18183776677214775,
+        "reason": "validation NLL ends 0.182 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"
+      }
+    },
+    "note": "contrasts involving a flagged arm carry a suppressed estimate and a NaN p value, and are excluded from their family's Benjamini-Hochberg multiplicity"
+  },
+  "net_benefit": {
+    "arms": [
+      "m2_frontal",
+      "m1",
+      "m0",
+      "m4_fusion"
+    ],
+    "reference": "m0",
+    "horizon_days": 1825,
+    "threshold_min_pct": 1,
+    "threshold_max_pct": 35,
+    "plot_min_pct": 2,
+    "plot_max_pct": 30,
+    "sparse_events_min": 15,
+    "estimator": "Kaplan-Meier cumulative incidence WITHIN the flagged set at the horizon, so the true- and false-positive terms come from one fit and no censored patient is dropped or double-counted; treat-all is the same code path with risk=None",
+    "sensitivity": "net_benefit_ipcw is a point-estimate-only per-patient IPCW sensitivity column using M0's frozen censoring_km_train; it is not the primary estimator and carries no interval",
+    "denominators": "each arm is estimated on its own patients and every paired difference on the intersection, which the note column states; the arms are deliberately not harmonised onto one population",
+    "multiplicity": "pointwise 95% percentile-bootstrap intervals and unadjusted two-sided bootstrap p values, from the one shared patient-level draw. NO multiplicity adjustment is applied across thresholds: the flagged sets are nested, so the grid is 35 views of one curve rather than 35 hypotheses",
+    "n_rows": 105,
+    "n_suppressed": 35
+  }
+}

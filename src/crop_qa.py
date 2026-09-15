@@ -37,18 +37,35 @@ This module produces FOUR artifacts:
      Cohen's kappa per item and flags any item over critical_error_threshold;
   3. protocol section 23 (ii) — the OUTCOME-RECORD audit: a SEPARATE sample of
      >= outcome_audit_min_records records with the CPT chronology a reviewer needs to
-     adjudicate the endpoint;
+     adjudicate the endpoint. `--build-outcome-packet <dir>` widens that sample to the
+     same two-reviewer `_r1`/`_r2`/`_adjudicated` shape the image audit uses, adds the
+     additive test-split extension the reviewer response needs, and emits one BLINDED
+     scoresheet per reviewer; `--score-outcome <filled workbook>` computes agreement,
+     Cohen kappa, PPV / NPV with sensitivity and specificity backed out, the event-date
+     difference, index-side agreement for the test subset, and the cohort-weighted label
+     error rate against the same 2% threshold, PER SCOPE (`prespecified`, `test_extension`,
+     `combined`) and per cohort anchor. Exactly one scope x anchor pair is the rule signed
+     before scoring began, and `--score-outcome` exits 0 only when THAT pair was actually
+     computed and cleared: 2 when it is exceeded, 3 when it could not be evaluated at all,
+     4 when no reviewer has scored anything yet, which is the state the shipped packet is
+     in and is NOT a pass;
   4. protocol section 7 — the laterality audit, over-sampling side_source == "recovered".
 
 DATA HYGIENE: outputs/ is not git-ignored, so nothing written there carries empi_anon.
 Contact-sheet tiles are labelled with an opaque per-run index (P0001, ...) whose key
 lives in derived-data/. Every audit workbook — which a clinical reviewer needs ids for —
-is written under derived-data/ and only AGGREGATE summaries go to outputs/.
+is written under derived-data/ and only AGGREGATE summaries go to outputs/. The one
+exception is the outcome-audit packet built by `--build-outcome-packet`, which is a
+reviewer deliverable and therefore has to leave derived-data/: it obeys the same rule by
+carrying an opaque `record_index` (A0001, ...) instead of empi_anon, with that key written
+back to derived-data/outcome_audit_index_key.csv.
 
 Run:  python3 -m src.crop_qa --dicom-root <DICOM root>   (full, decidable gate)
       python3 -m src.crop_qa                             (degraded: crop-only tiles)
       python3 -m src.crop_qa --rebuild-image-audit --sidecar A/labels.csv --sidecar B/labels.csv
       python3 -m src.crop_qa --score <filled image-audit workbook>
+      python3 -m src.crop_qa --build-outcome-packet <dir>
+      python3 -m src.crop_qa --score-outcome <filled outcome-audit workbook>
 
 Reviewers do not edit the workbook by hand: `python3 -m src.qa_review_app` serves the
 panels one at a time and writes one CSV per reviewer, which `--merge` folds back into the
@@ -77,6 +94,14 @@ from src.config import PROJECT_ROOT, load_config          # noqa: E402
 from src.preprocess_images import (                        # noqa: E402
     PreprocessParams, build_manifest, crop_stages, read_dicom,
 )
+# The ONE frozen-artifact guard, imported rather than reimplemented, the same way
+# src/sweep_convnext.py and src/eval_models.py take it. Three write paths in this module
+# take a caller-supplied path — `--outcome-summary`, `--build-outcome-packet` and
+# `--backup-workbook` — and every one of them reached open() unchecked, so pointing any of
+# them at derived-data/cohort/train_arms.json replaced the record of the single sealed read
+# and exited 0. The damage is not a wrong number, it is that make_manuscript.py,
+# manuscript_figures.py and eval_models.py all refuse to render from that moment on.
+from src.train_model import assert_not_frozen_artifact     # noqa: E402
 
 MODULE = "crop_qa"
 
@@ -120,6 +145,98 @@ _ERROR_ALIASES = {"ERROR", "FAIL", "N", "NO", "WRONG", "BAD", "0", "FALSE", "F"}
 # src/qa_review_app.py only ever writes the canonical SCORE_NA.
 _NA_ALIASES = {"NOT_ASSESSABLE", "NOT ASSESSABLE", "NOT-ASSESSABLE", "UNASSESSABLE",
                "N/A", "CANNOT_ASSESS", "CANNOT ASSESS", "UNDECIDABLE"}
+
+# --- Reviewer vocabulary for the protocol section 23 (ii) OUTCOME-RECORD audit ---
+# Four items, adjudicated from the CPT chronology alone. `event_confirmed` is a yes/no
+# verdict and reuses _normalize_score, where SCORE_OK == "Y" and SCORE_ERROR == "N";
+# the other three are VALUE items (a side, a date) that the reviewer states and the
+# scorer compares against the derived label afterwards, never before.
+OUTCOME_AUDIT_ITEMS = ("event_confirmed", "event_date", "event_side", "index_side")
+OUTCOME_AUDIT_YES_NO_ITEMS = ("event_confirmed",)
+OUTCOME_AUDIT_SIDE_ITEMS = ("event_side", "index_side")
+OUTCOME_AUDIT_DATE_ITEMS = ("event_date",)
+_SIDE_ALIASES = {"L": "L", "LEFT": "L", "LT": "L", "R": "R", "RIGHT": "R", "RT": "R"}
+
+# BLINDING CONTRACT. Every algorithmically derived column in the adjudication workbook
+# carries a `derived_` prefix, and a reviewer scoresheet may contain NO column with that
+# prefix. The rule is mechanical so it can be asserted rather than eyeballed: a reviewer
+# who can see `derived_primary_event` is not adjudicating the record, they are copying
+# the answer, and the agreement statistic that comes out of that is worthless.
+DERIVED_PREFIX = "derived_"
+OUTCOME_AUDIT_DERIVED_COLUMNS = (
+    "index_side", "contra_side", "primary_event", "event_date", "days_index_to_event",
+    "event_indicator", "time_from_landmark", "landmark_date", "last_observed",
+    "censor_reason", "has_contra_27447_day_0_90", "upper_bound_event",
+    "composite_uni_event", "augmented_event")
+# Context a reviewer needs to read the chronology at all. `index_date` is already the
+# `d0` anchor inside every chronology string, so withholding it would hide nothing.
+OUTCOME_AUDIT_SCORESHEET_CONTEXT = ("record_index", "index_date",
+                                    "n_knee_arthroplasty_cpt_rows", "cpt_chronology")
+
+# The pre-specified sample is 200 records (config outcome_audit_min_records, drawn at
+# reproducibility.random_seed). The reviewer-response extension is ADDITIVE: it does not
+# re-draw the 200, because running the pre-specified sample as written is what closes
+# deviation D22, and re-drawing it after reading the reviews would be a different study.
+OUTCOME_AUDIT_TEST_EXTENSION = 60
+OUTCOME_AUDIT_EXTENSION_SEED = 20260904        # recorded here so the draw is reproducible
+OUTCOME_AUDIT_INDEX_KEY_CSV = "outcome_audit_index_key.csv"
+OUTCOME_AUDIT_STRATUM_BASE = "prespecified"
+OUTCOME_AUDIT_STRATUM_EXT = "test_extension"
+
+# --- Which (scope, cohort anchor) combination the PRE-DECLARED decision rule binds on ---
+# `revision/outcome-audit/DECISION_RULE.md` is signed before any record is scored, so the
+# code must execute exactly the rule that was signed, and nothing stricter.
+#
+# SCOPE. The pre-specified draw is 100 events + 100 non-events taken cohort-wide; the
+# 60-record extension is drawn from the test split only. Pooling them gives a mixture that
+# is a simple random sample of no population, so a gate evaluated on `combined` would close
+# deviation D22 on a sample assembled AFTER the reviews were read. The gate is therefore the
+# pre-specified scope. `combined` and `test_extension` are computed and reported beside it.
+#
+# ANCHOR. `DECISION_RULE.md` section 3 names both count sets (locked cohort 533 / 3,176 and
+# test split 106 / 635), but section 1 defines the consequence over the LOCKED COHORT: the
+# lock reopens and the labels are rebuilt for all 3,709 patients. Only the locked-cohort
+# weighting can license that, so it is the anchor that binds. The test-split anchor
+# re-weights the SAME PPV and NPV to a population with a near-identical event fraction
+# (106/741 = 14.30% against 533/3,709 = 14.37%), so it is not independent evidence: letting
+# it trip the gate on its own would add an undeclared trigger whose entire effect is a
+# 0.0007 difference in the weights. It is reported, not binding.
+OUTCOME_AUDIT_GATE_SCOPE = OUTCOME_AUDIT_STRATUM_BASE
+OUTCOME_AUDIT_GATE_ANCHOR = "locked_cohort"
+
+# --- `--score-outcome` exit codes. FOUR outcomes, and only ONE of them is 0. ---
+# 2 keeps the meaning it already has here (`score_image_audit` returns 2 when a gate FAILS,
+# and `score_outcome_audit` already returns 2 for a missing workbook). 3 means the gate
+# could not be EVALUATED: non-zero, so it still stops a Makefile, a CI step or a shell `&&`
+# chain, but distinguishable from 2, whose pre-declared meaning is "reopen the cohort lock
+# and rebuild 3,709 labels" — the most expensive action in the study. Collapsing
+# "derived-data/ was not mounted" into that code would either trigger the rebuild on an
+# infrastructure fault or, far likelier, teach the operator to read 2 as "probably nothing".
+#
+# 4 is `awaiting_reviewer_input`, and it exists because this state used to return 0 while
+# its own gate row read "THE GATE HAS NOT RUN ... and is NOT a pass". The shipped packet has
+# every judgement cell blank, so the FIRST thing the operator does is run the scorer on it;
+# under the old mapping that printed a warning and exited 0, and the published contract
+# (`revision/HALT.md`, `revision/outcome-audit/RESULTS_TEMPLATE.md` row 26a) named only
+# three codes, so 0 read as "the gate passed". The CSV said otherwise, but the exit status
+# is what a shell, a Makefile and a hurried reader see. It is now its own non-zero code:
+# distinct from 3 because nothing is missing and nothing is broken, and distinct from 2
+# because no threshold was crossed. Nothing but a measured pass returns 0.
+OUTCOME_GATE_PASSED = 0
+OUTCOME_GATE_FAILED = 2
+OUTCOME_GATE_NOT_EVALUATED = 3
+OUTCOME_GATE_AWAITING_INPUT = 4
+
+# The four values `gate/outcome` can take in the summary CSV, and the exit code each one
+# carries. Exactly one row carries the status, so a reader never has to infer the verdict
+# from the absence of a failure row, and the exit code is a function of that same row.
+OUTCOME_GATE_STATUS = ("passed", "failed", "not_evaluated", "awaiting_reviewer_input")
+OUTCOME_GATE_EXIT_CODES = {
+    "passed": OUTCOME_GATE_PASSED,
+    "failed": OUTCOME_GATE_FAILED,
+    "not_evaluated": OUTCOME_GATE_NOT_EVALUATED,
+    "awaiting_reviewer_input": OUTCOME_GATE_AWAITING_INPUT,
+}
 
 
 def setup_logging(log_path: Path) -> logging.Logger:
@@ -636,10 +753,18 @@ def cohens_kappa(a: list[str], b: list[str]) -> float:
     the most likely result of a clean audit. Returning NaN and saying so is correct;
     reporting kappa = 0 there would read as chance-level agreement and be badly wrong.
     """
+    po, pe, n = _kappa_po_pe(a, b)
+    if n == 0 or abs(1.0 - pe) < 1e-12:
+        return float("nan")
+    return (po - pe) / (1.0 - pe)
+
+
+def _kappa_po_pe(a, b) -> tuple[float, float, int]:
+    """Observed and chance agreement for two raters over the same items."""
     a = list(a); b = list(b)
     n = len(a)
     if n == 0 or n != len(b):
-        return float("nan")
+        return (float("nan"), float("nan"), 0)
     cats = sorted(set(a) | set(b))
     idx = {c: i for i, c in enumerate(cats)}
     m = np.zeros((len(cats), len(cats)), dtype=float)
@@ -647,9 +772,74 @@ def cohens_kappa(a: list[str], b: list[str]) -> float:
         m[idx[x], idx[y]] += 1.0
     po = float(np.trace(m)) / n
     pe = float((m.sum(axis=0) * m.sum(axis=1)).sum()) / float(n * n)
-    if abs(1.0 - pe) < 1e-12:
+    return (po, pe, n)
+
+
+def cohens_kappa_se(a: list[str], b: list[str]) -> float:
+    """SE(kappa) ~= sqrt[ p_o(1 - p_o) / (n (1 - p_e)^2) ]. NaN wherever kappa is.
+
+    The large-sample approximation the protocol's analysis plan names. It is the one a
+    reader can check by hand from the published p_o, p_e and n, which matters more here
+    than a bootstrap would: the whole point of the audit is that somebody else can
+    recompute it. It is anticonservative when kappa is near 1 with a small n, so the
+    interval is reported as kappa +/- z*SE and labelled as the normal approximation.
+    """
+    po, pe, n = _kappa_po_pe(a, b)
+    if n == 0 or not np.isfinite(po) or abs(1.0 - pe) < 1e-12:
         return float("nan")
-    return (po - pe) / (1.0 - pe)
+    return float(np.sqrt(po * (1.0 - po) / (n * (1.0 - pe) ** 2)))
+
+
+# The audit reports proportions that are routinely 1.0 (a clean audit is x == n), where
+# the Wald interval collapses to zero width and would claim 100% to 100%. Wilson does
+# not degenerate, and the difference is the entire reason the test sample was extended:
+# 41 of 41 bottoms out at 91.4%, 101 of 101 at 96.3%.
+WILSON_Z = 1.96
+
+
+def wilson_interval(x: int, n: int, z: float = WILSON_Z) -> tuple[float, float, float]:
+    """Wilson score interval for a binomial proportion. Returns (p_hat, lo, hi).
+
+    centre     = (p + z^2/2n) / (1 + z^2/n)
+    half-width = z * sqrt( p(1-p)/n + z^2/4n^2 ) / (1 + z^2/n)
+
+    n == 0 returns NaNs rather than raising: an item nobody could assess has no
+    proportion, and the caller reports the empty denominator instead of a number.
+    """
+    n = int(n)
+    if n <= 0:
+        return (float("nan"), float("nan"), float("nan"))
+    p = float(x) / n
+    z2 = float(z) * float(z)
+    denom = 1.0 + z2 / n
+    centre = (p + z2 / (2.0 * n)) / denom
+    half = float(z) * np.sqrt(p * (1.0 - p) / n + z2 / (4.0 * n * n)) / denom
+    return (float(p), float(max(0.0, centre - half)), float(min(1.0, centre + half)))
+
+
+def backout_sens_spec(ppv: float, npv: float, n_pos: int, n_neg: int) -> tuple[float, float]:
+    """Sensitivity and specificity implied by PPV, NPV and the two cohort strata sizes.
+
+    Under the audit's 100-event / 100-non-event stratified draw the DIRECTLY estimable
+    quantities are PPV inside the algorithm-positive stratum and NPV inside the negative
+    one; sensitivity and specificity are not, because the sampling fractions differ by a
+    factor of about six. Rescaling by the cohort counts N+ and N- recovers them:
+
+        Sens = PPV*N+ / (PPV*N+ + (1 - NPV)*N-)
+        Spec = NPV*N- / (NPV*N- + (1 - PPV)*N+)
+
+    Reading the naive in-sample rate as a cohort rate is the mistake this exists to
+    prevent, and it is not a small one.
+    """
+    if not (np.isfinite(ppv) and np.isfinite(npv)) or n_pos < 0 or n_neg < 0:
+        return (float("nan"), float("nan"))
+    tp = ppv * n_pos
+    fn = (1.0 - npv) * n_neg
+    tn = npv * n_neg
+    fp = (1.0 - ppv) * n_pos
+    sens = tp / (tp + fn) if (tp + fn) > 0 else float("nan")
+    spec = tn / (tn + fp) if (tn + fp) > 0 else float("nan")
+    return (float(sens), float(spec))
 
 
 def _normalize_score(v) -> str | None:
@@ -665,6 +855,51 @@ def _normalize_score(v) -> str | None:
     if s in _NA_ALIASES:
         return SCORE_NA
     return "UNPARSED"
+
+
+def _normalize_side(v) -> str | None:
+    """"L" / "R" / SCORE_NA / "UNPARSED" / None, on the same contract as _normalize_score.
+
+    None still means "not reviewed yet", so a blank cell and a cell the reviewer marked
+    NOT_ASSESSABLE stay distinguishable in a half-finished workbook.
+    """
+    if v is None:
+        return None
+    s = str(v).strip().upper()
+    if s == "" or s in {"NAN", "NA", "NONE"}:
+        return None
+    if s in _NA_ALIASES:
+        return SCORE_NA
+    return _SIDE_ALIASES.get(s, "UNPARSED")
+
+
+def _normalize_date(v) -> str | None:
+    """An ISO date string / SCORE_NA / "UNPARSED" / None, same contract again.
+
+    A reviewer who answers "no event" leaves the date blank, which parses to None and
+    drops the row out of the date denominator without any special case: the date items
+    are defined only over the records where both reviewers found an event.
+    """
+    if v is None:
+        return None
+    s = str(v).strip()
+    if s == "" or s.upper() in {"NAN", "NA", "NONE"}:
+        return None
+    if s.upper() in _NA_ALIASES:
+        return SCORE_NA
+    try:
+        return pd.Timestamp(s).date().isoformat()
+    except Exception:
+        return "UNPARSED"
+
+
+def _outcome_normalizer(item: str):
+    """The parser that belongs to one outcome-audit item."""
+    if item in OUTCOME_AUDIT_SIDE_ITEMS:
+        return _normalize_side
+    if item in OUTCOME_AUDIT_DATE_ITEMS:
+        return _normalize_date
+    return _normalize_score
 
 
 def score_image_audit(cfg, workbook: Path, log: logging.Logger) -> int:
@@ -786,6 +1021,13 @@ def rebuild_image_audit(cfg, sidecar_paths: list[Path], log: logging.Logger,
     `crop_qa.audit_splits` has always asked for all three.
     """
     coh = cfg.path(cfg["paths"]["cohort_dir"])
+    # `backup_name` is a caller-supplied FILENAME joined onto the cohort directory, which
+    # is exactly where the two sealed artifacts live, so `--backup-workbook train_arms.json`
+    # would have copied the image-audit workbook over the record of the single sealed read
+    # and returned 0. Checked HERE rather than at the copy, so the refusal costs nothing
+    # and lands before the re-draw.
+    backup_path = (assert_not_frozen_artifact(coh / backup_name, what="--backup-workbook")
+                   if backup_name else None)
     qa = cfg["crop_qa"]
     seed = int(cfg["reproducibility"]["random_seed"])
     image_format = str(cfg["preprocess"]["shards"]["image_format"])
@@ -823,8 +1065,8 @@ def rebuild_image_audit(cfg, sidecar_paths: list[Path], log: logging.Logger,
         list(qa["score_items"]), int(qa["n_reviewers"]), seed, index_of,
         full_film_keys=full_film_keys, prefer_keys=prefer_keys)
     info["n_carried_over"] = int(take["key"].astype(str).isin(prefer_keys).sum())
-    if backup_name and wb_path.exists():
-        backup = coh / backup_name
+    if backup_path is not None and wb_path.exists():
+        backup = backup_path
         if backup.exists():
             log.info("backup already present, not overwriting: %s", backup)
         else:
@@ -867,17 +1109,11 @@ def rebuild_image_audit(cfg, sidecar_paths: list[Path], log: logging.Logger,
 # =============================================================================
 # Protocol section 23 (ii) — OUTCOME-RECORD audit
 # =============================================================================
-def build_outcome_audit(cfg, min_records: int, seed: int,
-                        log: logging.Logger | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """>= min_records outcome records with the CPT chronology needed to adjudicate them.
+def outcome_audit_pool(cfg) -> pd.DataFrame:
+    """The LOCKED cohort, with the outcome fields and the split, as one sampling frame.
 
-    A SEPARATE sample from the image audit (protocol section 23: "A second sample of at
-    least 200 outcome records will be reviewed using CPT chronology and available
-    post-event images"). Events are deliberately over-sampled: the endpoint being
-    validated is the EVENT, and a sample drawn at the natural 14% prevalence would give
-    a reviewer ~28 events to check.
-
-    Returns (workbook, cpt_rows_long, info).
+    outcomes.parquet is a superset (6,381 rows); the audit universe is the locked cohort,
+    so the merge is an inner join onto final_cohort and never the other way round.
     """
     coh = cfg.path(cfg["paths"]["cohort_dir"])
     fc = pd.read_parquet(coh / "final_cohort.parquet")[
@@ -890,27 +1126,19 @@ def build_outcome_audit(cfg, min_records: int, seed: int,
          "has_contra_27447_day_0_90", "upper_bound_event", "composite_uni_event",
          "augmented_event", "side_source"]]
     sp = pd.read_parquet(coh / "patient_splits.parquet")[["empi_anon", "split"]]
-
-    # outcomes.parquet is a superset (6,381 rows); the audit universe is the LOCKED cohort.
     pool = fc.merge(out, on="empi_anon", how="inner", suffixes=("", "_outcomes"))
-    pool = pool.merge(sp, on="empi_anon", how="left")
-    n_events = int(pool["primary_event"].astype(bool).sum())
+    return pool.merge(sp, on="empi_anon", how="left")
 
-    n_target = int(min(min_records, len(pool)))
-    n_ev_take = int(min(n_events, max(1, n_target // 2)))
-    ev = pool[pool["primary_event"].astype(bool)]
-    nonev = pool[~pool["primary_event"].astype(bool)]
-    take_ev = stratified_sample(ev, ["side_source"], n_ev_take, seed) if n_ev_take else ev.head(0)
-    take_ne = stratified_sample(nonev, ["side_source"], n_target - len(take_ev), seed)
-    take = pd.concat([take_ev, take_ne])
-    if len(take) < n_target:
-        rest = pool.loc[~pool.index.isin(take.index)]
-        extra = min(len(rest), n_target - len(take))
-        if extra:
-            take = pd.concat([take, rest.sample(n=extra, random_state=seed)])
-    take = take.reset_index(drop=True)
 
-    # ---- the CPT chronology the reviewer adjudicates against ----
+def attach_cpt_chronology(cfg, take: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Attach the decodable `cpt_chronology` string, and return the long CPT rows with it.
+
+    One chronology entry per knee-arthroplasty CPT line, as
+    `<date> d<days from index> <CPT> [<laterality modifier>]`, joined by " ; ". That
+    string is the ONLY evidence the reviewer gets: it is what makes the audit blind to
+    the derived label, and it is why the audit can run at all now that the source DICOMs
+    are gone.
+    """
     codes = [str(c) for c in cfg["prior_knee_arthroplasty_cpt"].keys()]
     cpt = pd.read_parquet(cfg.parquet_path("cpt"),
                           columns=["empi_anon", "cpt_code", "cpt_group_modifier", "date_anon"])
@@ -933,6 +1161,40 @@ def build_outcome_audit(cfg, min_records: int, seed: int,
     take = take.merge(chrono, on="empi_anon", how="left").merge(n_rows, on="empi_anon", how="left")
     take["cpt_chronology"] = take["cpt_chronology"].fillna("(no knee-arthroplasty CPT rows)")
     take["n_knee_arthroplasty_cpt_rows"] = take["n_knee_arthroplasty_cpt_rows"].fillna(0).astype(int)
+    return take, cpt_long
+
+
+def build_outcome_audit(cfg, min_records: int, seed: int,
+                        log: logging.Logger | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """>= min_records outcome records with the CPT chronology needed to adjudicate them.
+
+    A SEPARATE sample from the image audit (protocol section 23: "A second sample of at
+    least 200 outcome records will be reviewed using CPT chronology and available
+    post-event images"). Events are deliberately over-sampled: the endpoint being
+    validated is the EVENT, and a sample drawn at the natural 14% prevalence would give
+    a reviewer ~28 events to check.
+
+    Returns (workbook, cpt_rows_long, info).
+    """
+    pool = outcome_audit_pool(cfg)
+    n_events = int(pool["primary_event"].astype(bool).sum())
+
+    n_target = int(min(min_records, len(pool)))
+    n_ev_take = int(min(n_events, max(1, n_target // 2)))
+    ev = pool[pool["primary_event"].astype(bool)]
+    nonev = pool[~pool["primary_event"].astype(bool)]
+    take_ev = stratified_sample(ev, ["side_source"], n_ev_take, seed) if n_ev_take else ev.head(0)
+    take_ne = stratified_sample(nonev, ["side_source"], n_target - len(take_ev), seed)
+    take = pd.concat([take_ev, take_ne])
+    if len(take) < n_target:
+        rest = pool.loc[~pool.index.isin(take.index)]
+        extra = min(len(rest), n_target - len(take))
+        if extra:
+            take = pd.concat([take, rest.sample(n=extra, random_state=seed)])
+    take = take.reset_index(drop=True)
+
+    # ---- the CPT chronology the reviewer adjudicates against ----
+    take, cpt_long = attach_cpt_chronology(cfg, take)
 
     # blank reviewer columns
     take["reviewer_event_confirmed_Y_N"] = ""
@@ -971,6 +1233,768 @@ def build_outcome_audit(cfg, min_records: int, seed: int,
                  info["n_sampled"], info["n_events_sampled"], info["n_nonevents_sampled"],
                  info["cohort_pool"], info["n_cpt_rows_total"])
     return take, cpt_long, info
+
+
+# -----------------------------------------------------------------------------
+# The reviewer-response extension (R3.1): 60 EXTRA test-split records
+# -----------------------------------------------------------------------------
+def draw_outcome_audit_extension(pool: pd.DataFrame, already: set[str], n_extra: int,
+                                 seed: int, split: str = "test") -> pd.DataFrame:
+    """`n_extra` further records from `split`, DISJOINT from the records already drawn.
+
+    Reviewer 3 asks whether the index side holds on the test patients, and the
+    pre-specified sample carries only 41 of them: 41 of 41 correct bottoms out at a
+    Wilson lower bound of 91.4%, which is not an answer. 101 of 101 reaches 96.3%.
+
+    The extension is ADDITIVE and it is drawn separately for a reason. Re-drawing all 200
+    from the test split would give a tighter interval and would also abandon the
+    pre-specified sample, which is the thing that closes deviation D22; a reviewer would
+    read it, correctly, as changing the sample after reading the reviews. So the 200
+    stand exactly as drawn, the extension carries its own seed and its own stratum label,
+    and every statistic is reported for both strata separately as well as pooled.
+
+    Kept as a pure function over a frame so the design is testable without the cohort
+    parquets. Event/non-event balance and the side_source stratification mirror
+    `build_outcome_audit`, so the extension is the same design restricted to one split.
+    """
+    rest = pool[(pool["split"] == split) & (~pool["empi_anon"].isin(set(already)))]
+    n_extra = int(min(max(0, n_extra), len(rest)))
+    if n_extra == 0:
+        return rest.head(0).reset_index(drop=True)
+    ev = rest[rest["primary_event"].astype(bool)]
+    ne = rest[~rest["primary_event"].astype(bool)]
+    n_ev = int(min(len(ev), max(1, n_extra // 2))) if len(ev) else 0
+    take_ev = stratified_sample(ev, ["side_source"], n_ev, seed) if n_ev else ev.head(0)
+    take_ne = stratified_sample(ne, ["side_source"], n_extra - len(take_ev), seed)
+    take = pd.concat([take_ev, take_ne])
+    if len(take) < n_extra:
+        spare = rest.loc[~rest.index.isin(take.index)]
+        top_up = min(len(spare), n_extra - len(take))
+        if top_up:
+            take = pd.concat([take, spare.sample(n=top_up, random_state=seed)])
+    return take.sort_index().reset_index(drop=True)
+
+
+def widen_outcome_audit_workbook(base: pd.DataFrame, n_reviewers: int = 2,
+                                 items: tuple[str, ...] = OUTCOME_AUDIT_ITEMS,
+                                 shuffle_seed: int | None = None) -> pd.DataFrame:
+    """Turn the single-reviewer outcome workbook into the two-reviewer adjudication sheet.
+
+    Mirrors the `<item>_r1` / `<item>_r2` / `<item>_adjudicated` triplet layout that
+    `image_audit_workbook.csv` already uses, with `notes_r<k>` and `adjudicator_notes`,
+    so both protocol section 23 audits merge and score through the same shape.
+
+    Two things change beyond widening:
+
+    * every algorithmically derived column is renamed with the `derived_` prefix, which
+      turns the blinding rule into something a test can assert rather than a habit;
+    * `empi_anon` is replaced by an opaque `record_index`. The workbook is a reviewer
+      deliverable and therefore leaves `derived-data/`, which is the only git-ignored
+      tree in the project; the id -> index key stays behind under `derived-data/`, the
+      same split `crop_qa_index_key.csv` already makes for the contact sheet.
+
+    `shuffle_seed` reorders the rows before the index is assigned, and it is not
+    cosmetic: the pre-specified sample is sorted with all 100 events first, so a
+    reviewer working down an unshuffled sheet would learn the derived label from the row
+    number alone and the blinding would be worth nothing.
+    """
+    df = base.copy()
+    if shuffle_seed is not None:
+        df = df.sample(frac=1.0, random_state=int(shuffle_seed)).reset_index(drop=True)
+    df = df.reset_index(drop=True)
+    df["record_index"] = [f"A{i + 1:04d}" for i in range(len(df))]
+    if "sample_stratum" not in df.columns:
+        df["sample_stratum"] = OUTCOME_AUDIT_STRATUM_BASE
+
+    ren = {c: f"{DERIVED_PREFIX}{c}" for c in OUTCOME_AUDIT_DERIVED_COLUMNS if c in df.columns}
+    df = df.rename(columns=ren)
+
+    for k in range(1, n_reviewers + 1):
+        for it in items:
+            df[f"{it}_r{k}"] = ""
+        df[f"notes_r{k}"] = ""
+    for it in items:
+        df[f"{it}_adjudicated"] = ""
+    df["adjudicator_notes"] = ""
+
+    context = ["record_index", "sample_stratum", "split", "side_source",
+               "n_concordant_signals", "index_date", "n_knee_arthroplasty_cpt_rows",
+               "cpt_chronology"]
+    derived = [f"{DERIVED_PREFIX}{c}" for c in OUTCOME_AUDIT_DERIVED_COLUMNS]
+    reviewer: list[str] = []
+    for k in range(1, n_reviewers + 1):
+        reviewer += [f"{it}_r{k}" for it in items] + [f"notes_r{k}"]
+    reviewer += [f"{it}_adjudicated" for it in items] + ["adjudicator_notes"]
+    cols = [c for c in context + derived + reviewer if c in df.columns]
+    return df[cols]
+
+
+def outcome_audit_scoresheet(widened: pd.DataFrame,
+                             items: tuple[str, ...] = OUTCOME_AUDIT_ITEMS) -> pd.DataFrame:
+    """One reviewer's blank sheet: the chronology, the four questions, and nothing else.
+
+    Same shape as `review-packet/scoresheet_reviewer<k>.csv` — an opaque row id, the
+    evidence, one column per item, then `notes`. Every `derived_` column is dropped, and
+    so are `split` and `side_source`: `side_source == "recovered"` says the index side
+    was inferred by rule rather than coded, which is precisely the thing the `index_side`
+    item is asking the reviewer to check independently.
+    """
+    out = pd.DataFrame({c: widened[c] for c in OUTCOME_AUDIT_SCORESHEET_CONTEXT
+                        if c in widened.columns})
+    for it in items:
+        out[it] = ""
+    out["notes"] = ""
+    leaked = [c for c in out.columns if c.startswith(DERIVED_PREFIX)] + \
+             [c for c in ("empi_anon", "split", "side_source") if c in out.columns]
+    if leaked:                                   # belt and braces; the construction cannot
+        raise AssertionError(f"scoresheet would leak {leaked}")   # produce one today
+    return out
+
+
+def build_outcome_audit_packet(cfg, out_dir: Path, log: logging.Logger | None = None,
+                               min_records: int | None = None, seed: int | None = None,
+                               n_test_extension: int = OUTCOME_AUDIT_TEST_EXTENSION,
+                               extension_seed: int = OUTCOME_AUDIT_EXTENSION_SEED,
+                               n_reviewers: int | None = None,
+                               write_cpt_rows: bool = True) -> dict:
+    """Emit the two-reviewer outcome-audit packet: workbook, both blank scoresheets, key.
+
+    The pre-specified 200 come through `build_outcome_audit` untouched, at the config
+    seed, so a reviewer can rerun that call and get the sample deviation D22 records. The
+    test extension is drawn on top with its own seed. Nothing here re-draws the 200.
+
+    Writes into `out_dir`:
+      adjudication_workbook.csv   the widened `_r1`/`_r2`/`_adjudicated` merge target
+      scoresheet_reviewer1.csv    blank, blinded
+      scoresheet_reviewer2.csv    blank, blinded
+    and into the git-ignored cohort dir:
+      outcome_audit_index_key.csv  record_index -> empi_anon
+      outcome_audit_cpt_rows.csv   the long CPT rows behind every chronology string
+    """
+    qa = cfg["crop_qa"]
+    min_records = int(qa["outcome_audit_min_records"]) if min_records is None else int(min_records)
+    seed = int(cfg["reproducibility"]["random_seed"]) if seed is None else int(seed)
+    n_reviewers = int(qa["n_reviewers"]) if n_reviewers is None else int(n_reviewers)
+
+    # `out_dir` comes straight off the command line and every basename under it is fixed,
+    # so the packet is checked BEFORE the sample is drawn rather than at the write: a run
+    # aimed at derived-data/cohort, or at a directory where one of these names is a link
+    # to a sealed artifact, must cost nothing and must not half-write the packet.
+    out_dir = Path(out_dir)
+    packet_paths = [assert_not_frozen_artifact(out_dir / "adjudication_workbook.csv",
+                                               what="--build-outcome-packet")]
+    packet_paths += [assert_not_frozen_artifact(out_dir / f"scoresheet_reviewer{k}.csv",
+                                                what="--build-outcome-packet")
+                     for k in range(1, n_reviewers + 1)]
+
+    base, _, base_info = build_outcome_audit(cfg, min_records, seed, log)
+    base = base.assign(sample_stratum=OUTCOME_AUDIT_STRATUM_BASE)
+
+    ext_ids: list[str] = []
+    if n_test_extension > 0:
+        pool = outcome_audit_pool(cfg)
+        ext = draw_outcome_audit_extension(pool, set(base["empi_anon"]), n_test_extension,
+                                           extension_seed, split="test")
+        if len(ext):
+            ext["reviewer_event_confirmed_Y_N"] = ""
+            ext["reviewer_event_date"] = ""
+            ext["reviewer_event_side"] = ""
+            ext["reviewer_agrees_with_primary_event_Y_N"] = ""
+            ext["reviewer_notes"] = ""
+            ext = ext.assign(sample_stratum=OUTCOME_AUDIT_STRATUM_EXT)
+            ext_ids = ext["empi_anon"].tolist()
+    else:
+        ext = base.head(0)
+
+    combined = pd.concat([base, ext[[c for c in base.columns if c in ext.columns]]],
+                         ignore_index=True) if len(ext) else base
+    # The chronology is re-attached over the WHOLE sample in one pass, so the extension's
+    # strings are built by exactly the same code path as the pre-specified sample's.
+    combined = combined.drop(columns=[c for c in ("cpt_chronology",
+                                                  "n_knee_arthroplasty_cpt_rows")
+                                      if c in combined.columns])
+    combined, cpt_long = attach_cpt_chronology(cfg, combined)
+
+    # Shuffled ONCE, here, so the record_index the reviewers see and the id key written
+    # to derived-data/ cannot drift apart: `widen` is handed the already-shuffled frame.
+    shuffled = combined.sample(frac=1.0, random_state=int(extension_seed)).reset_index(drop=True)
+    widened = widen_outcome_audit_workbook(shuffled, n_reviewers=n_reviewers, shuffle_seed=None)
+    key = pd.DataFrame({"record_index": widened["record_index"].tolist(),
+                        "empi_anon": shuffled["empi_anon"].astype(str).tolist(),
+                        "sample_stratum": shuffled["sample_stratum"].tolist(),
+                        "split": shuffled["split"].tolist()})
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    wb_path, *sheet_paths = packet_paths        # every one checked above, before the draw
+    widened.to_csv(wb_path, index=False)
+    sheet = outcome_audit_scoresheet(widened)
+    for pth in sheet_paths:
+        sheet.to_csv(pth, index=False)
+
+    coh = cfg.path(cfg["paths"]["cohort_dir"])
+    coh.mkdir(parents=True, exist_ok=True)
+    key.to_csv(assert_not_frozen_artifact(coh / OUTCOME_AUDIT_INDEX_KEY_CSV,
+                                          what="--build-outcome-packet"), index=False)
+    if write_cpt_rows:
+        cpt_long.to_csv(assert_not_frozen_artifact(coh / OUTCOME_AUDIT_CPT_CSV,
+                                                   what="--build-outcome-packet"), index=False)
+
+    info = {
+        "n_prespecified": int(len(base)),
+        "n_test_extension": int(len(ext)),
+        "n_total": int(len(widened)),
+        "prespecified_seed": seed,
+        "extension_seed": int(extension_seed),
+        "n_reviewers": n_reviewers,
+        "by_split": widened["split"].value_counts().to_dict(),
+        "by_stratum": widened["sample_stratum"].value_counts().to_dict(),
+        "n_events_derived": int(widened[f"{DERIVED_PREFIX}primary_event"].astype(bool).sum()),
+        "n_cpt_rows_total": int(len(cpt_long)),
+        "n_workbook_columns": int(widened.shape[1]),
+        "n_scoresheet_columns": int(sheet.shape[1]),
+        "workbook": str(wb_path),
+        "scoresheets": [str(p) for p in sheet_paths],
+        "index_key": str(coh / OUTCOME_AUDIT_INDEX_KEY_CSV),
+        "cpt_rows": str(coh / OUTCOME_AUDIT_CPT_CSV) if write_cpt_rows else "",
+        "prespecified_by_split": base_info.get("by_split", {}),
+        "extension_ids_are_disjoint": bool(not (set(ext_ids) & set(base["empi_anon"]))),
+    }
+    if log is not None:
+        log.info("outcome-audit packet: %d records (%d pre-specified + %d test extension), "
+                 "%d test-split patients, %d workbook columns, %d blinded scoresheet columns",
+                 info["n_total"], info["n_prespecified"], info["n_test_extension"],
+                 info["by_split"].get("test", 0), info["n_workbook_columns"],
+                 info["n_scoresheet_columns"])
+        log.info("packet -> %s ; index key (git-ignored) -> %s", _rel(wb_path),
+                 _rel(coh / OUTCOME_AUDIT_INDEX_KEY_CSV))
+    return info
+
+
+# -----------------------------------------------------------------------------
+# Scoring the completed outcome audit (R3.0 + R3.1)
+# -----------------------------------------------------------------------------
+def _outcome_reference(wb: pd.DataFrame, item: str, n_reviewers: int = 2) -> pd.Series:
+    """The adjudicated reference standard for one item, per row.
+
+    The adjudicator's answer where one is recorded; otherwise the reviewers' answer where
+    they agree; otherwise missing. That is the workflow the instructions describe:
+    adjudication is a separate recorded step that touches only the disagreements, so
+    demanding a filled `_adjudicated` cell on every row would throw away every record the
+    two reviewers already settled between them. NOT_ASSESSABLE stays NOT_ASSESSABLE and
+    leaves the denominator further down; it is never silently read as agreement.
+    """
+    norm = _outcome_normalizer(item)
+    n = len(wb)
+    adj = (wb[f"{item}_adjudicated"].map(norm) if f"{item}_adjudicated" in wb.columns
+           else pd.Series([None] * n, index=wb.index, dtype=object))
+    cols = [f"{item}_r{k}" for k in range(1, n_reviewers + 1) if f"{item}_r{k}" in wb.columns]
+    revs = [wb[c].map(norm) for c in cols]
+    out = []
+    for i in range(n):
+        a = adj.iloc[i]
+        if a is not None and a != "UNPARSED":
+            out.append(a)
+            continue
+        vals = [r.iloc[i] for r in revs]
+        if vals and all(v is not None and v != "UNPARSED" for v in vals) and len(set(vals)) == 1:
+            out.append(vals[0])
+        else:
+            out.append(None)
+    return pd.Series(out, index=wb.index, dtype=object)
+
+
+def _derived(wb: pd.DataFrame, name: str) -> pd.Series:
+    """A derived-label column, under its prefixed name or its legacy bare one."""
+    for c in (f"{DERIVED_PREFIX}{name}", name):
+        if c in wb.columns:
+            return wb[c]
+    return pd.Series([None] * len(wb), index=wb.index, dtype=object)
+
+
+def outcome_audit_cohort_counts(cfg) -> dict[str, tuple[int, int]]:
+    """Algorithm-positive / algorithm-negative counts, for the PPV -> sensitivity rescale.
+
+    Two anchors, both named in `DECISION_RULE.md` section 3: `locked_cohort` (533 / 3,176)
+    and `test_split` (106 / 635). They are NOT symmetric in status. The consequence the
+    rule declares in its section 1 is defined over the locked cohort — the lock reopens and
+    the labels are rebuilt for all 3,709 patients — so `locked_cohort` is the anchor the
+    gate binds on (`OUTCOME_AUDIT_GATE_ANCHOR`) and `test_split` is reported beside it
+    because R3.1 asks about the test split specifically.
+
+    This function used to be read as if both anchors gated, which would have tripped the
+    rule if EITHER weighted rate exceeded 2%. That is stricter than the signed rule and was
+    nowhere labelled as an addition to it. Reading `patient_splits.parquet` is not a sealed
+    read, so there was never a protocol problem here, only an undeclared decision rule.
+    """
+    pool = outcome_audit_pool(cfg)[["empi_anon", "primary_event", "split"]]
+    ev = pool["primary_event"].astype(bool)
+    counts = {"locked_cohort": (int(ev.sum()), int((~ev).sum()))}
+    is_test = pool["split"].astype(str) == "test"
+    if bool(is_test.any()):
+        counts["test_split"] = (int((ev & is_test).sum()), int(((~ev) & is_test).sum()))
+    return counts
+
+
+def outcome_label_window(cfg) -> tuple[int, int]:
+    """The day-offset window a primary event must fall in: (landmark, horizon].
+
+    (90, 1826] from config `timeline`, and it is NOT the day-1825 evaluation clamp.
+    Those two numbers are easy to confuse and mean different things: 1826 is the last day
+    on which a contralateral 27447 still counts as a five-year event (`src/outcomes.py`),
+    while 1825 is where the horizon-specific metrics are evaluated because inverse
+    probability of censoring weights are undefined at 1826 (deviation D8). The audit is
+    checking the LABEL, so it uses the label's window.
+    """
+    tl = cfg.get("timeline", {}) if hasattr(cfg, "get") else {}
+    landmark = int(tl.get("landmark_days", 90))
+    horizon = int(round(float(tl.get("horizon_years", 5)) * float(tl.get("days_per_year", 365.25))))
+    return (landmark, horizon)
+
+
+def score_outcome_audit(cfg, workbook: Path, log: logging.Logger,
+                        out_csv: Path | None = None,
+                        cohort_counts: dict[str, tuple[int, int]] | None = None,
+                        horizon_days: int | None = None,
+                        landmark_days: int | None = None) -> int:
+    """Read a FILLED outcome-audit workbook; report every statistic R3.0 and R3.1 need.
+
+    Answers, in order:
+
+      1. inter-reviewer raw agreement per item BEFORE adjudication, with a Wilson 95% CI;
+      2. Cohen kappa per item with SE(kappa) and a normal-approximation interval;
+      3. the derived label against the adjudicated reference: PPV in the algorithm-positive
+         stratum and NPV in the negative one (the only directly estimable quantities under
+         a 100/100 stratified draw), each with a Wilson CI, then sensitivity and
+         specificity backed out with the cohort counts N+ and N-;
+      4. among confirmed events, the median absolute event-date difference in days and the
+         proportion whose five-year classification flips;
+      5. index-side agreement with a Wilson CI, reported SEPARATELY for the test subset.
+         That separate test-subset number is the whole of the answer to R3.1;
+      6. the observed label error rate against the pre-specified 2% threshold, weighted
+         back to the cohort PER SCOPE, with the consequence stated rather than left to be
+         inferred, and with the one scope the pre-declared rule binds on named as such.
+
+    THE GATE HAS FOUR OUTCOMES, and only ONE of them exits 0. It always writes exactly one
+    `gate/outcome` row into the summary CSV, so the verdict is never inferred from the
+    absence of a failure row, and the exit status is a function of that same row:
+
+      passed                   the pre-specified-scope, locked-cohort-anchored weighted
+                               error rate was computed and does not exceed the threshold
+                               -> 0. THE ONLY 0.
+      failed                   it was computed and exceeds it -> 2, and the pre-declared
+                               rule reopens the cohort lock
+      not_evaluated            it could NOT be computed — the cohort counts, the
+                               pre-specified rows or the decided records were missing.
+                               -> 3. This is the case that used to return 0 while logging
+                               that the rate did not exceed the threshold, which is a
+                               claim the run had made no measurement to support.
+      awaiting_reviewer_input  nothing has been scored yet, so there is no audit to gate.
+                               -> 4. This one used to return 0 as well, on the same
+                               reasoning as `score_image_audit`, while its own gate row
+                               read "THE GATE HAS NOT RUN ... and is NOT a pass". The
+                               shipped packet is blank by construction, so that 0 was the
+                               first status the operator would ever see from this scorer,
+                               and against a published contract naming only 0, 2 and 3 it
+                               reads as a pass. 4 is its own code: nothing is missing (3)
+                               and no threshold was crossed (2), the audit simply has not
+                               happened yet.
+
+    A scope or anchor OTHER than the binding pair going over the threshold is logged
+    loudly and recorded in the CSV, but does not change the exit status: the rule that
+    decides the exit status is the one that was signed before the records were scored.
+    """
+    qa = cfg["crop_qa"]
+    n_rev = int(qa["n_reviewers"])
+    thresh = float(qa["critical_error_threshold"])
+    items = list(OUTCOME_AUDIT_ITEMS)
+    out_csv = (cfg.path(qa["outcome_audit_csv"]) if out_csv is None
+               else assert_not_frozen_artifact(out_csv, what="--outcome-summary"))
+    _lm, _hz = outcome_label_window(cfg)
+    horizon_days = _hz if horizon_days is None else int(horizon_days)
+    landmark_days = _lm if landmark_days is None else int(landmark_days)
+
+    workbook = Path(workbook)
+    if not workbook.exists():
+        log.error("outcome-audit workbook not found: %s", workbook)
+        return 2
+    wb = pd.read_csv(workbook, dtype=str, keep_default_na=False)
+    log.info("scoring %d outcome-audit rows from %s (%d reviewers, %d items, threshold %.1f%%, "
+             "label window (day %d, day %d])", len(wb), workbook, n_rev, len(items),
+             100.0 * thresh, landmark_days, horizon_days)
+
+    rows: list[dict] = []
+
+    def add(section, metric, item, scope, status, n=None, k=None, est=None,
+            lo=None, hi=None, se=None, detail=""):
+        def f(v):
+            return "" if v is None or (isinstance(v, float) and not np.isfinite(v)) else round(float(v), 6)
+        rows.append({"section": section, "metric": metric, "item": item, "scope": scope,
+                     "status": status, "n": "" if n is None else int(n),
+                     "k": "" if k is None else int(k), "estimate": f(est),
+                     "ci_low": f(lo), "ci_high": f(hi), "se": f(se), "detail": detail})
+
+    # ---- 1 + 2. inter-reviewer agreement and kappa, BEFORE adjudication ----------
+    total_scored = 0
+    for item in items:
+        cols = [f"{item}_r{k}" for k in range(1, n_rev + 1)]
+        missing = [c for c in cols if c not in wb.columns]
+        if missing:
+            add("inter_reviewer", "raw_agreement", item, "all", f"missing columns {missing}")
+            continue
+        norm = _outcome_normalizer(item)
+        scored = wb[cols].map(norm)
+        n_unparsed = int((scored == "UNPARSED").sum().sum())
+        not_assessable = (scored == SCORE_NA).any(axis=1)
+        n_na = int(not_assessable.sum())
+        complete = (scored.notna().all(axis=1) & (scored != "UNPARSED").all(axis=1)
+                    & ~not_assessable)
+        sub = scored[complete]
+        total_scored += int(len(sub))
+        if sub.empty:
+            add("inter_reviewer", "raw_agreement", item, "all", "awaiting reviewer input",
+                n=0, detail=f"n_not_assessable={n_na}; n_unparsed={n_unparsed}")
+            continue
+        a = sub[cols[0]].tolist()
+        b = sub[cols[1]].tolist() if n_rev >= 2 else a
+        n_agree = int(sum(1 for x, y in zip(a, b) if x == y))
+        p, lo, hi = wilson_interval(n_agree, len(sub))
+        add("inter_reviewer", "raw_agreement", item, "all", "scored", n=len(sub), k=n_agree,
+            est=p, lo=lo, hi=hi,
+            detail=f"n_not_assessable={n_na}; n_unparsed={n_unparsed}; Wilson 95% CI")
+        if n_rev >= 2:
+            kap = cohens_kappa(a, b)
+            se = cohens_kappa_se(a, b)
+            if np.isnan(kap):
+                add("inter_reviewer", "cohens_kappa", item, "all",
+                    "undefined (no variation)", n=len(sub),
+                    detail="both reviewers used one category, so chance agreement is 1")
+            else:
+                # SE(kappa) carries a p_o(1 - p_o) factor, so perfect observed agreement
+                # drives it to exactly zero and the interval collapses onto the point
+                # estimate. That is a degeneracy of the formula, not evidence of
+                # precision, and it must be said rather than printed as "1.000 to 1.000".
+                degenerate = n_agree == len(sub)
+                add("inter_reviewer", "cohens_kappa", item, "all",
+                    "scored (SE degenerate at perfect agreement)" if degenerate else "scored",
+                    n=len(sub), est=kap, lo=kap - WILSON_Z * se, hi=kap + WILSON_Z * se,
+                    se=se, detail=("observed agreement is exactly 1, so SE(kappa) is 0 by "
+                                   "construction; quote the raw-agreement Wilson interval "
+                                   "for precision, not this one" if degenerate else
+                                   "kappa +/- 1.96 SE, normal approximation"))
+
+    # ---- the adjudicated reference standard --------------------------------------
+    ref = {it: _outcome_reference(wb, it, n_rev) for it in items}
+    stratum = (wb["sample_stratum"] if "sample_stratum" in wb.columns
+               else pd.Series([OUTCOME_AUDIT_STRATUM_BASE] * len(wb), index=wb.index))
+    split = (wb["split"].astype(str) if "split" in wb.columns
+             else pd.Series([""] * len(wb), index=wb.index))
+    derived_event = _derived(wb, "primary_event").map(
+        lambda v: str(v).strip().upper() in {"TRUE", "1", "YES", "Y"})
+
+    scopes = {"combined": pd.Series([True] * len(wb), index=wb.index)}
+    for name in (OUTCOME_AUDIT_STRATUM_BASE, OUTCOME_AUDIT_STRATUM_EXT):
+        sel = stratum.astype(str) == name
+        if bool(sel.any()):
+            scopes[name] = sel
+
+    # ---- 3. PPV, NPV, and the sensitivity / specificity back-out ------------------
+    conf = ref["event_confirmed"]
+    decided = conf.map(lambda v: v in (SCORE_OK, SCORE_ERROR))
+    est_pn: dict[str, tuple[float, float]] = {}
+    for scope, sel in scopes.items():
+        for metric, want_pos, hit in (("ppv", True, SCORE_OK), ("npv", False, SCORE_ERROR)):
+            m = sel & decided & (derived_event if want_pos else ~derived_event)
+            n = int(m.sum())
+            if n == 0:
+                add("label_accuracy", metric, "event_confirmed", scope,
+                    "awaiting adjudicated reference", n=0)
+                continue
+            k = int((conf[m] == hit).sum())
+            p, lo, hi = wilson_interval(k, n)
+            add("label_accuracy", metric, "event_confirmed", scope, "scored", n=n, k=k,
+                est=p, lo=lo, hi=hi, detail="Wilson 95% CI, directly estimable stratum")
+            est_pn[f"{scope}|{metric}"] = (p, n, k)
+
+    # Why the counts are missing has to survive to the gate: "the gate did not run" is only
+    # actionable if it also says what was not there.
+    counts_error: str | None = None
+    if cohort_counts is None:
+        try:
+            cohort_counts = outcome_audit_cohort_counts(cfg)
+        except Exception as exc:                     # the cohort parquets may not be present
+            counts_error = f"{type(exc).__name__}: {exc}"
+            log.error("cohort counts unavailable (%s). Sensitivity and specificity cannot be "
+                      "backed out AND THE PRE-SPECIFIED 2%% GATE CANNOT BE EVALUATED: the "
+                      "design-weighted rate is undefined without N+ and N-.", counts_error)
+            cohort_counts = {}
+    elif not cohort_counts:
+        counts_error = "the caller passed an empty cohort_counts mapping"
+    cohort_counts = cohort_counts or {}
+    for scope in scopes:
+        pv = est_pn.get(f"{scope}|ppv")
+        nv = est_pn.get(f"{scope}|npv")
+        if pv is None or nv is None:
+            continue
+        for anchor, (n_pos, n_neg) in cohort_counts.items():
+            sens, spec = backout_sens_spec(pv[0], nv[0], n_pos, n_neg)
+            det = f"back-out from PPV/NPV at N+={n_pos}, N-={n_neg}"
+            add("label_accuracy", "sensitivity", "event_confirmed", f"{scope}|{anchor}",
+                "derived", est=sens, detail=det)
+            add("label_accuracy", "specificity", "event_confirmed", f"{scope}|{anchor}",
+                "derived", est=spec, detail=det)
+
+    # ---- 4. event-date difference and the five-year classification flip -----------
+    idx_date = pd.to_datetime(wb["index_date"], errors="coerce") if "index_date" in wb.columns \
+        else pd.Series([pd.NaT] * len(wb), index=wb.index)
+    der_date = pd.to_datetime(_derived(wb, "event_date"), errors="coerce")
+    ref_date = pd.to_datetime(ref["event_date"].where(
+        ref["event_date"].map(lambda v: v not in (None, SCORE_NA, "UNPARSED"))), errors="coerce")
+    confirmed = decided & (conf == SCORE_OK)
+    both = confirmed & der_date.notna() & ref_date.notna()
+    n_both = int(both.sum())
+    n_no_derived_date = int((confirmed & der_date.isna()).sum())
+    if n_both == 0:
+        add("event_date", "median_abs_diff_days", "event_date", "confirmed_events",
+            "awaiting adjudicated reference", n=0,
+            detail=f"{n_no_derived_date} confirmed events have no derived date to compare")
+    else:
+        diff = (ref_date[both] - der_date[both]).dt.days.abs()
+        add("event_date", "median_abs_diff_days", "event_date", "confirmed_events",
+            "scored", n=n_both, est=float(diff.median()),
+            detail=f"IQR {float(diff.quantile(0.25)):.1f} to {float(diff.quantile(0.75)):.1f}; "
+                   f"max {int(diff.max())}; {n_no_derived_date} confirmed events had no "
+                   f"derived date and are excluded")
+        def _in_window(dates):
+            d = (dates - idx_date[both]).dt.days
+            return (d > landmark_days) & (d <= horizon_days)
+        n_flip = int((_in_window(der_date[both]) != _in_window(ref_date[both])).sum())
+        p, lo, hi = wilson_interval(n_flip, n_both)
+        add("event_date", "five_year_window_flip", "event_date", "confirmed_events",
+            "scored", n=n_both, k=n_flip, est=p, lo=lo, hi=hi,
+            detail=f"five-year classification is day-offset in (day {landmark_days}, "
+                   f"day {horizon_days}], so day {horizon_days + 1} is the first day "
+                   f"outside it; this is the label window, not the day-1825 evaluation "
+                   f"clamp (deviation D8)")
+
+    # ---- 5. index side, reported separately for the test subset (R3.1) ------------
+    der_side = _derived(wb, "index_side").map(_normalize_side)
+    ref_side = ref["index_side"]
+    side_ok = ref_side.map(lambda v: v in ("L", "R")) & der_side.map(lambda v: v in ("L", "R"))
+    for scope, sel in (("all", pd.Series([True] * len(wb), index=wb.index)),
+                       ("test", split == "test")):
+        m = sel & side_ok
+        n = int(m.sum())
+        n_na_side = int((sel & ref_side.map(lambda v: v == SCORE_NA)).sum())
+        if n == 0:
+            add("index_side", "agreement", "index_side", scope,
+                "awaiting adjudicated reference", n=0,
+                detail=f"n_not_assessable={n_na_side}")
+            continue
+        k = int((ref_side[m] == der_side[m]).sum())
+        p, lo, hi = wilson_interval(k, n)
+        add("index_side", "agreement", "index_side", scope, "scored", n=n, k=k, est=p,
+            lo=lo, hi=hi,
+            detail=f"Wilson 95% CI; n_not_assessable={n_na_side}"
+                   + ("; this is the R3.1 number" if scope == "test" else ""))
+
+    # ---- 6. the pre-specified 2% rule --------------------------------------------
+    # The naive in-sample discordance rate is NOT the cohort label error rate: events are
+    # over-sampled about six-fold, so the sample rate overstates the cohort rate by
+    # roughly that factor. The rule is evaluated on the design-weighted rate,
+    #   [ (1-PPV)*N+ + (1-NPV)*N- ] / (N+ + N-),
+    # and the naive rate is printed beside it so nobody quotes the wrong one.
+    n_dec = int(decided.sum())
+    n_disc = int((decided & (conf.map(lambda v: v == SCORE_OK) != derived_event)).sum())
+    if n_dec:
+        p, lo, hi = wilson_interval(n_disc, n_dec)
+        add("label_error", "sample_rate", "event_confirmed", "combined", "scored",
+            n=n_dec, k=n_disc, est=p, lo=lo, hi=hi,
+            detail="NAIVE in-sample rate over a 100/100 stratified draw; NOT the cohort "
+                   "rate and not the quantity the threshold is compared against")
+    else:
+        add("label_error", "sample_rate", "event_confirmed", "combined",
+            "awaiting adjudicated reference", n=0)
+    # Per scope as well, because a discordance concentrated entirely in the 60-record
+    # extension is invisible in the pooled figure.
+    for scope, sel in scopes.items():
+        if scope == "combined":
+            continue
+        m = sel & decided
+        s_dec = int(m.sum())
+        if not s_dec:
+            add("label_error", "sample_rate", "event_confirmed", scope,
+                "awaiting adjudicated reference", n=0)
+            continue
+        s_disc = int((m & (conf.map(lambda v: v == SCORE_OK) != derived_event)).sum())
+        p, lo, hi = wilson_interval(s_disc, s_dec)
+        add("label_error", "sample_rate", "event_confirmed", scope, "scored",
+            n=s_dec, k=s_disc, est=p, lo=lo, hi=hi,
+            detail="NAIVE in-sample rate within this scope; NOT the cohort rate and not "
+                   "the quantity the threshold is compared against")
+
+    # ---- the design-weighted rate and the verdict, PER SCOPE ----------------------
+    # Every scope x anchor combination is emitted, and exactly one of them is the rule
+    # that was signed before scoring began (OUTCOME_AUDIT_GATE_SCOPE at
+    # OUTCOME_AUDIT_GATE_ANCHOR). Emitting only `combined` would close deviation D22 on a
+    # pool of a cohort-wide draw and a test-restricted extension, which is a simple random
+    # sample of no population; emitting all of them without saying which one binds would
+    # leave the decision to whoever reads the CSV, after the fact.
+    exceeded: list[str] = []          # the BINDING pair, the only one that sets the status
+    also_over: list[str] = []         # reported pairs over threshold, which do NOT
+    for scope in scopes:
+        pv, nv = est_pn.get(f"{scope}|ppv"), est_pn.get(f"{scope}|npv")
+        if pv is None or nv is None:
+            add("label_error", "cohort_weighted_rate", "event_confirmed", scope,
+                "not estimable in this scope", n=0,
+                detail="the design-weighted rate needs BOTH a PPV and an NPV, and this "
+                       "scope has no decided records in one of the two algorithm strata")
+            continue
+        for anchor, (n_pos, n_neg) in cohort_counts.items():
+            binding = (scope == OUTCOME_AUDIT_GATE_SCOPE
+                       and anchor == OUTCOME_AUDIT_GATE_ANCHOR)
+            tot = n_pos + n_neg
+            rate = (((1.0 - pv[0]) * n_pos + (1.0 - nv[0]) * n_neg) / tot if tot
+                    else float("nan"))
+            _, ppv_lo, ppv_hi = wilson_interval(pv[2], pv[1])
+            _, npv_lo, npv_hi = wilson_interval(nv[2], nv[1])
+            env_hi = (((1.0 - ppv_lo) * n_pos + (1.0 - npv_lo) * n_neg) / tot if tot
+                      else float("nan"))
+            env_lo = (((1.0 - ppv_hi) * n_pos + (1.0 - npv_hi) * n_neg) / tot if tot
+                      else float("nan"))
+            # The rule says EXCEEDS, so a rate that lands exactly on the threshold does not
+            # trip it. `rate` is a weighted combination rather than a plain x/n, so it misses
+            # the threshold by an ulp when it should equal it: (1 - 0.96)*100/200 evaluates to
+            # 0.020000000000000018. Comparing bare would reopen the cohort lock on a rounding
+            # error, which is the single most expensive false alarm this module can raise.
+            over = bool(np.isfinite(rate) and (rate - thresh) > 1e-12)
+            role = ("PRE-SPECIFIED GATE: this is the scope and cohort anchor the "
+                    "pre-declared decision rule binds on" if binding else
+                    f"REPORTED, NOT THE GATE; the gate is scope "
+                    f"{OUTCOME_AUDIT_GATE_SCOPE} at anchor {OUTCOME_AUDIT_GATE_ANCHOR}")
+            add("label_error", "cohort_weighted_rate", "event_confirmed", f"{scope}|{anchor}",
+                "scored", n=tot, est=rate, lo=env_lo, hi=env_hi,
+                detail=f"[(1-PPV)*N+ + (1-NPV)*N-]/(N+ + N-) at N+={n_pos}, N-={n_neg}; the "
+                       f"interval is the envelope of the PPV and NPV Wilson limits, not a "
+                       f"nominal 95% CI. {role}")
+            add("label_error", "exceeds_threshold", "event_confirmed", f"{scope}|{anchor}",
+                "scored", est=1.0 if over else 0.0,
+                detail=(("EXCEEDS the pre-specified threshold: protocol section 23 (i) and "
+                         "the pre-declared decision rule reopen the cohort lock and rebuild "
+                         "labels for every patient" if binding else
+                         "EXCEEDS the pre-specified threshold, but this scope/anchor is not "
+                         "the pre-declared gate: report it, do not act on it by rewriting "
+                         "the rule after the fact") if over else
+                        ("at or below the pre-specified threshold: the cohort lock is "
+                         "retained" if binding else
+                         "at or below the pre-specified threshold")) + f". {role}")
+            if over:
+                (exceeded if binding else also_over).append(
+                    f"{scope}|{anchor} ({100.0 * rate:.2f}% > {100.0 * thresh:.2f}%)")
+
+    # ---- the gate outcome, written as ONE row so it is never inferred from absence ----
+    gate_pair = f"{OUTCOME_AUDIT_GATE_SCOPE}|{OUTCOME_AUDIT_GATE_ANCHOR}"
+    missing: list[str] = []
+    if OUTCOME_AUDIT_GATE_SCOPE not in scopes:
+        seen = sorted({str(v) for v in stratum}) or ["<none>"]
+        missing.append(f"the workbook carries no `{OUTCOME_AUDIT_GATE_SCOPE}` rows "
+                       f"(sample_stratum values present: {', '.join(seen)})")
+    elif (est_pn.get(f"{OUTCOME_AUDIT_GATE_SCOPE}|ppv") is None
+          or est_pn.get(f"{OUTCOME_AUDIT_GATE_SCOPE}|npv") is None):
+        missing.append(f"the `{OUTCOME_AUDIT_GATE_SCOPE}` scope has no decided records in "
+                       f"one of the two algorithm strata, so PPV or NPV is not estimable "
+                       f"and the design-weighted rate is undefined")
+    if OUTCOME_AUDIT_GATE_ANCHOR not in cohort_counts:
+        have = ", ".join(sorted(cohort_counts)) or "<none>"
+        why = f" ({counts_error})" if counts_error else ""
+        missing.append(f"no cohort counts N+/N- for anchor `{OUTCOME_AUDIT_GATE_ANCHOR}`"
+                       f"{why}; anchors available: {have}")
+
+    bind_rate = next((r["estimate"] for r in rows
+                      if r["section"] == "label_error"
+                      and r["metric"] == "cohort_weighted_rate"
+                      and r["scope"] == gate_pair), None)
+    if total_scored == 0:
+        gate, rc = "awaiting_reviewer_input", OUTCOME_GATE_AWAITING_INPUT
+        gate_detail = ("THE GATE HAS NOT RUN: no item has two completed reviewer columns, "
+                       "so there is no adjudication to gate. This is the expected state of "
+                       "a freshly built packet and is NOT a pass")
+    elif missing:
+        gate, rc = "not_evaluated", OUTCOME_GATE_NOT_EVALUATED
+        gate_detail = ("THE GATE COULD NOT BE EVALUATED and this run makes NO claim about "
+                       "the label error rate: " + "; ".join(missing))
+    elif exceeded:
+        gate, rc = "failed", OUTCOME_GATE_FAILED
+        gate_detail = ("the pre-declared rule is TRIPPED at " + "; ".join(exceeded)
+                       + ": reopen the cohort lock and rebuild the labels for every patient")
+    else:
+        gate, rc = "passed", OUTCOME_GATE_PASSED
+        gate_detail = (f"the design-weighted label error rate at {gate_pair} does not "
+                       f"exceed critical_error_threshold={100.0 * thresh:.2f}%: the cohort "
+                       f"lock is retained")
+    if also_over:
+        gate_detail += (". NOTE, and report this: " + "; ".join(also_over)
+                        + " exceeded the threshold but is not the pre-declared gate")
+    add("gate", "outcome", "event_confirmed", gate_pair, gate,
+        est=bind_rate if isinstance(bind_rate, float) else None, detail=gate_detail)
+
+    summary = pd.DataFrame(rows)
+    summary["gate_outcome"] = gate
+    summary["n_workbook_rows"] = int(len(wb))
+    summary["critical_error_threshold"] = thresh
+    summary["n_reviewers"] = n_rev
+    summary["label_landmark_days"] = int(landmark_days)
+    summary["label_horizon_days"] = int(horizon_days)
+    for anchor, (n_pos, n_neg) in cohort_counts.items():
+        summary[f"cohort_n_pos_{anchor}"] = n_pos
+        summary[f"cohort_n_neg_{anchor}"] = n_neg
+    out_csv.parent.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(out_csv, index=False)
+    log.info("outcome-audit aggregate -> %s", out_csv)
+    for r in rows:
+        log.info("  %-14s %-24s %-22s %-14s n=%s k=%s est=%s ci=%s..%s", r["section"],
+                 r["metric"], r["scope"], r["status"], r["n"], r["k"], r["estimate"],
+                 r["ci_low"], r["ci_high"])
+
+    # A scope or anchor over the threshold that is NOT the pre-declared pair is shouted
+    # about but does not move the exit status: the rule that decides the status is the one
+    # that was signed before the records were scored.
+    if also_over:
+        log.warning("*** OVER THRESHOLD OUTSIDE THE PRE-DECLARED GATE *** %s. The gate is "
+                    "scope %s at anchor %s; report this discrepancy in the manuscript "
+                    "rather than resolving it by changing the rule after the fact.",
+                    "; ".join(also_over), OUTCOME_AUDIT_GATE_SCOPE, OUTCOME_AUDIT_GATE_ANCHOR)
+
+    if gate == "awaiting_reviewer_input":
+        log.warning("AWAITING REVIEWER INPUT: no item has two completed reviewer columns yet, "
+                    "so THE GATE HAS NOT RUN and this is not a pass. Fill the `_r1` and `_r2` "
+                    "columns of %s (event_confirmed is Y, N or %s; event_side and index_side "
+                    "are L, R or %s; event_date is a date) and re-run --score-outcome. "
+                    "Exit status %d, which is NOT %d: %d is reserved for a gate that RAN "
+                    "and measured a rate at or under the threshold.",
+                    workbook, SCORE_NA, SCORE_NA, OUTCOME_GATE_AWAITING_INPUT,
+                    OUTCOME_GATE_PASSED, OUTCOME_GATE_PASSED)
+    elif gate == "not_evaluated":
+        log.error("*** THE PRE-SPECIFIED %.2f%% GATE WAS NOT EVALUATED *** %s. This run "
+                  "makes NO claim about the label error rate and MUST NOT be recorded as "
+                  "clearing the threshold; deviation D22 stays open until the gate runs. "
+                  "Exit status %d (not %d, which means the threshold was exceeded).",
+                  100.0 * thresh, "; ".join(missing), OUTCOME_GATE_NOT_EVALUATED,
+                  OUTCOME_GATE_FAILED)
+    elif gate == "failed":
+        log.error("*** LABEL ERROR RATE OVER THRESHOLD *** the design-weighted label error "
+                  "rate exceeds critical_error_threshold=%.2f%% at the pre-declared gate: "
+                  "%s. The pre-declared decision rule reopens the cohort lock and rebuilds "
+                  "labels for every patient; no model may be selected, tuned or thresholded "
+                  "on this adjudication.", 100.0 * thresh, "; ".join(exceeded))
+    else:
+        n_pos, n_neg = cohort_counts[OUTCOME_AUDIT_GATE_ANCHOR]
+        log.info("GATE PASSED: the design-weighted label error rate at scope %s, anchor %s "
+                 "(N+=%d, N-=%d) is %s and does not exceed critical_error_threshold=%.2f%%; "
+                 "the cohort lock is retained.", OUTCOME_AUDIT_GATE_SCOPE,
+                 OUTCOME_AUDIT_GATE_ANCHOR, n_pos, n_neg,
+                 f"{100.0 * bind_rate:.4f}%" if isinstance(bind_rate, float) else "unknown",
+                 100.0 * thresh)
+    return rc
 
 
 # =============================================================================
@@ -1390,6 +2414,33 @@ def main(argv=None) -> int:
                     help="skip exporting the per-row film+crop reviewer panels")
     ap.add_argument("--score", default=None,
                     help="score a COMPLETED protocol section 23 image-audit workbook and exit")
+    ap.add_argument("--score-outcome", default=None, metavar="WORKBOOK",
+                    help="score a COMPLETED protocol section 23 (ii) OUTCOME-record audit "
+                         "workbook and exit. Reports inter-reviewer agreement and Cohen kappa "
+                         "per item, PPV / NPV against the adjudicated reference with the "
+                         "sensitivity and specificity backed out, the event-date difference, "
+                         "index-side agreement separately for the test subset, and the "
+                         "cohort-weighted label error rate against the 2%% threshold, per "
+                         "scope and per cohort anchor. Exits 0 if the pre-declared gate "
+                         "(scope %s at anchor %s) was computed and cleared, 2 if it was "
+                         "exceeded, 3 if it could not be evaluated."
+                         % (OUTCOME_AUDIT_GATE_SCOPE, OUTCOME_AUDIT_GATE_ANCHOR))
+    ap.add_argument("--outcome-summary", default=None, metavar="CSV",
+                    help="with --score-outcome, write the aggregate here instead of to "
+                         "config crop_qa.outcome_audit_csv")
+    ap.add_argument("--build-outcome-packet", default=None, metavar="DIR",
+                    help="build the two-reviewer protocol section 23 (ii) packet into DIR "
+                         "(adjudication workbook + one blinded scoresheet per reviewer) and "
+                         "exit. Draws the pre-specified sample unchanged, then the additive "
+                         "test extension. Does not touch the image audit or the contact sheet.")
+    ap.add_argument("--outcome-test-extension", type=int, default=OUTCOME_AUDIT_TEST_EXTENSION,
+                    metavar="N", help="records added to the pre-specified sample from the test "
+                                      "split by --build-outcome-packet (0 disables the "
+                                      f"extension; default {OUTCOME_AUDIT_TEST_EXTENSION})")
+    ap.add_argument("--outcome-extension-seed", type=int, default=OUTCOME_AUDIT_EXTENSION_SEED,
+                    metavar="SEED", help="seed for the additive test extension and for the row "
+                                         "shuffle that blinds the scoresheets (default "
+                                         f"{OUTCOME_AUDIT_EXTENSION_SEED})")
     ap.add_argument("--rebuild-image-audit", action="store_true",
                     help="rebuild ONLY the protocol section 23 (i) workbook and its missing "
                          "reviewer panels, then exit. Does not touch the contact sheet, the "
@@ -1411,6 +2462,17 @@ def main(argv=None) -> int:
     # ---- scorer mode: reads a filled workbook, writes the aggregate, exits ----
     if args.score:
         return score_image_audit(cfg, Path(args.score).expanduser(), log)
+
+    # ---- the same two modes for the section 23 (ii) outcome-record audit ----
+    if args.score_outcome:
+        out_csv = Path(args.outcome_summary).expanduser() if args.outcome_summary else None
+        return score_outcome_audit(cfg, Path(args.score_outcome).expanduser(), log,
+                                   out_csv=out_csv)
+    if args.build_outcome_packet:
+        build_outcome_audit_packet(cfg, Path(args.build_outcome_packet).expanduser(), log,
+                                   n_test_extension=int(args.outcome_test_extension),
+                                   extension_seed=int(args.outcome_extension_seed))
+        return 0
 
     # ---- targeted rebuild of the protocol section 23 (i) sample ----
     if args.rebuild_image_audit:

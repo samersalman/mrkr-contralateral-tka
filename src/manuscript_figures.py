@@ -2,7 +2,7 @@
 
 MRKR Contralateral TKA. This module renders exactly the figures the manuscript embeds and
 nothing else. It is the only module allowed to write into ``manuscript.figures_dir``;
-``src/make_manuscript.py`` consumes :func:`figures` for the numbering, titles and captions
+The reporting layer consumes :func:`figures` for the numbering, titles and captions
 and never re-derives them. It writes exactly one table, and only because a figure computed
 it: ``{split}_risk_tertiles.csv`` (see figure 3 below). Everything else under
 ``outputs/tables/`` belongs to ``src/eval_models.py``.
@@ -65,7 +65,7 @@ Assumptions bought, stated so a reader can price them:
 
 Provenance: a whole-module render also writes ``figures_manifest.json`` into the directory
 it rendered into, recording the split, the sealed read's training contract hash and the
-sha256 of every image it wrote. ``src/make_manuscript.py`` embeds bytes it did not draw and
+sha256 of every image it wrote. The reporting layer embeds bytes it did not draw and
 has no other way to tell a validation figure 1 from a sealed-split one of the same
 filename; its ``verify()`` reads this file and refuses to build on images it does not
 describe. See the section comment above :func:`build_manifest`.
@@ -92,6 +92,7 @@ import argparse
 import hashlib
 import json
 import logging
+import os
 import re
 import sys
 import textwrap
@@ -107,7 +108,7 @@ import numpy as np                                 # noqa: E402
 import pandas as pd                                # noqa: E402
 from matplotlib.patches import FancyArrowPatch, Rectangle   # noqa: E402
 
-from src.config import Config, load_config         # noqa: E402
+from src.config import PROJECT_ROOT, Config, load_config  # noqa: E402
 
 # ``src.eval_models`` pulls in ``src.model_clinical``, which pulls in ``src.features_clinical``
 # and ``src.followup``; both import duckdb at module level for the Phase 1 ingestion path.
@@ -316,13 +317,81 @@ TERTILE_STYLE = [
 # time, because a caption assembled from whatever a CSV happens to say cannot   #
 # fail when the CSV moves - it just prints something else.                      #
 # --------------------------------------------------------------------------- #
+# PATIENT IDENTIFIERS ARE NOT IN THE REPOSITORY. Figure 1's case key
+# (<empi_anon>_frontal_<uid12>, uid12 = preprocess_images.uid_short of the SOPInstanceUID_anon)
+# and the empi_anon of Figure 2's four cases name real MRKR patients. They are read from the
+# git-ignored FIGURE_CASES_FILE, {"fig1_case_key": "...", "find_case_ids": {"TN": "...",
+# "FN": "...", "FP": "...", "TP": "..."}}, or from the environment: FIGURE_CASES_ENV_FIG1, and
+# FIGURE_CASES_ENV_FIND as "TN=<empi_anon>,FN=<empi_anon>,FP=<empi_anon>,TP=<empi_anon>".
+# Without them the module imports and every figure that names no patient renders; Figures 1
+# and 2 raise FigureCasesUnavailable, which says what to set.
+FIGURE_CASES_FILE = "derived-data/cohort/figure_cases.json"
+FIGURE_CASES_ENV_FIG1 = "MRKR_FIG1_CASE_KEY"
+FIGURE_CASES_ENV_FIND = "MRKR_FIND_CASE_IDS"
+
+
+class FigureCasesUnavailable(FileNotFoundError):
+    """Figure 1 or 2 was asked for, and the patient identifiers it names are not configured."""
+
+
+def _load_figure_case_ids() -> tuple[str | None, dict[str, str], str | None]:
+    """(Figure 1 case key, {cell: empi_anon}, problem); the environment wins over the file."""
+    path = PROJECT_ROOT / FIGURE_CASES_FILE
+    doc: dict = {}
+    problem = None
+    if path.is_file():
+        try:
+            doc = json.loads(path.read_text())
+            if not isinstance(doc, dict) or not isinstance(doc.get("find_case_ids", {}), dict):
+                raise ValueError("expected an object with an object under find_case_ids")
+        except (OSError, ValueError) as exc:
+            doc, problem = {}, f"{FIGURE_CASES_FILE} could not be read ({type(exc).__name__})"
+    fig1 = os.environ.get(FIGURE_CASES_ENV_FIG1) or str(doc.get("fig1_case_key") or "")
+    raw = os.environ.get(FIGURE_CASES_ENV_FIND)
+    if raw:
+        find = dict(item.split("=", 1) for item in raw.split(",") if "=" in item)
+    else:
+        find = dict(doc.get("find_case_ids") or {})
+    ids = {str(k).strip(): str(v).strip() for k, v in find.items() if str(v).strip()}
+    return fig1.strip() or None, ids, problem
+
+
+_FIG1_CASE_KEY, _FIND_CASE_IDS, _FIGURE_CASES_PROBLEM = _load_figure_case_ids()
+
+
+def _unset(what: str) -> str:
+    """A stand-in that names no patient and matches no file or manifest row."""
+    return f"<{what} is not configured>"
+
+
+def _figure_cases_help() -> str:
+    return (f"Patient identifiers are not distributed with this repository: put them in "
+            f"{FIGURE_CASES_FILE} (git-ignored) or set {FIGURE_CASES_ENV_FIG1} and "
+            f"{FIGURE_CASES_ENV_FIND}, as the comment above FIGURE_CASES_FILE describes."
+            + (f" Also: {_FIGURE_CASES_PROBLEM}." if _FIGURE_CASES_PROBLEM else ""))
+
+
+def _require_figure1_case_key(key: str) -> str:
+    if not key or str(key).startswith("<"):
+        raise FigureCasesUnavailable(f"{MODULE}: Figure 1 needs its case key. "
+                                     f"{_figure_cases_help()}")
+    return key
+
+
+def _require_figure2_case_ids() -> None:
+    missing = [cell for cell, pid, _ in FIND_CASES if not pid or str(pid).startswith("<")]
+    if missing:
+        raise FigureCasesUnavailable(f"{MODULE}: Figure 2 needs the empi_anon of its "
+                                     f"{', '.join(missing)} case(s). {_figure_cases_help()}")
+
+
 # Figure 1's radiograph. A DEVELOPMENT-split film, deliberately: the sealed split's
 # reviewer panels are crop-only (the full-film panels were rendered before the test crops
 # existed and the source DICOMs are gone), so no test-split case can show a pre-crop film
 # at all. This one is a bilateral weight-bearing frontal whose contralateral knee is the
 # RIGHT one, so the half-select, the marker on the discarded half and the mirror step are
 # all visible in a single case.
-FIG1_CASE_KEY = "REDACTED-CASE-KEY"
+FIG1_CASE_KEY = _FIG1_CASE_KEY or _unset("the Figure 1 case key")
 # Pearson correlation between the crop this module reconstructs from the recovered film by
 # replaying the pipeline's own geometry and the crop actually shipped in the shard. It is
 # the evidence that the localization box drawn on the second tile is the real one, and it
@@ -356,8 +425,10 @@ INTERP_PANEL_DIRNAME = "panels"
 # between the columns cannot then be a difference in radiographic severity.
 # (cell, empi_anon, published five-year risk), in the column order the figure draws.
 FIND_KLG = 2.0
-FIND_CASES = (("TN", "REDACTED-EMPI", 0.036776), ("FN", "REDACTED-EMPI", 0.052575),
-              ("FP", "REDACTED-EMPI", 0.207177), ("TP", "REDACTED-EMPI", 0.397715))
+FIND_CASES = (("TN", _FIND_CASE_IDS.get("TN") or _unset("the TN case"), 0.036776),
+              ("FN", _FIND_CASE_IDS.get("FN") or _unset("the FN case"), 0.052575),
+              ("FP", _FIND_CASE_IDS.get("FP") or _unset("the FP case"), 0.207177),
+              ("TP", _FIND_CASE_IDS.get("TP") or _unset("the TP case"), 0.397715))
 FIND_RISK_TOL = 5e-4             # the precision the caption prints, so a match is a match
 # The operating point interpretability used: the risk quantile at which predicted positives
 # equal observed cases. Cells are assigned against the PUBLISHED risk, so the figure's cells
@@ -394,9 +465,10 @@ FIND_CELL_WORD = {"TP": "true positive", "FP": "false positive",
 FOREST_ABLATION_N = 315          # patients with a frontal AND at least one non-frontal crop
 FOREST_OCCLUSION_N = 734         # patients the frontal arm scores on the sealed split
 FOREST_BORDER_IDENTICAL = 677    # of those, bit-identical after the band is re-zeroed
-FOREST_DEGENERATE_TIED = 676     # largest group sharing one identical risk, border-band only
-FOREST_DEGENERATE_DISTINCT = 59  # distinct risks the border-band-only control produces
-FOREST_DEGENERATE_AUROC = 0.497
+# The border-band-only control's three anchors stood here: 676 patients tied on one risk,
+# 59 distinct risks, AUROC 0.497. The control is WITHDRAWN under R2.2, so the figure draws
+# it nowhere and the caption states no number for it. See item 1 of the block comment
+# above FOREST_ARMS for why removal rather than a caveat.
 # The one anatomic condition in interp_occlusion.csv whose interval excludes zero. It is
 # NOT drawn (the fill value is a nuisance choice, not a finding), which is exactly why the
 # caption has to name it: a sentence about "every anatomic occlusion interval" that is
@@ -537,7 +609,7 @@ def assert_split(split: str) -> str:
 def default_split(cfg: Config) -> str:
     """The split the manuscript reports, from ``manuscript.report_split``.
 
-    Mirrors ``src.make_manuscript.report_split``. The two render modules read the same key so
+    Mirrors the reporting layer's ``report_split``. The two render modules read the same key
     a document and its figures cannot describe different splits; ``--split`` overrides it for
     a one-off render without editing the config back and forth.
     """
@@ -547,7 +619,7 @@ def default_split(cfg: Config) -> str:
 def readable_splits(split: str) -> tuple[str, ...]:
     """The splits whose patient rows a render of ``split`` is allowed to materialise.
 
-    Mirrors :func:`src.make_manuscript.readable_splits` and is tested against it. A
+    Mirrors the reporting layer's ``readable_splits`` and is tested against it. A
     validation render gets the development splits and nothing else; only a sealed render
     gets the sealed rows, and only after
     :func:`src.eval_models.assert_sealed_read_is_recorded` has passed.
@@ -563,7 +635,7 @@ def readable_splits(split: str) -> tuple[str, ...]:
 def forbid_test_rows(cfg: Config, split: str) -> bool:
     """Whether the feature-table read must push the sealed rows out, for ``split``.
 
-    Deliberately the same expression as ``src.make_manuscript.forbid_test_rows``, and tested
+    Deliberately the same expression as the reporting layer's ``forbid_test_rows``, and tested
     against it: the two render modules describe the same split of the same study in the same
     document set, so a split one of them may read and the other may not is a contradiction,
     not a configuration. ``model_eval.forbid_test_split`` is read, never written.
@@ -582,7 +654,7 @@ def forbid_test_rows(cfg: Config, split: str) -> bool:
 # One rule, three readings, and they cannot be allowed to disagree:             #
 #   * src.eval_models.suppress_unfit_contrasts APPLIES it, blanking a row and   #
 #     setting the ``suppressed`` column figure 4 reads back;                    #
-#   * src.make_manuscript.DISQUALIFYING mirrors it, to decide whether a figure  #
+#   * the reporting layer's DISQUALIFYING mirrors it, to decide whether a       #
 #     belongs in the document and whether an arm may be interpreted in prose;   #
 #   * this table mirrors it, to decide whether a figure may be DRAWN at all.    #
 # test_the_two_render_modules_disqualify_the_same_statuses pins the second and  #
@@ -590,7 +662,7 @@ def forbid_test_rows(cfg: Config, split: str) -> bool:
 # a second opinion about the same arm on the same split.                        #
 #                                                                              #
 # It is a mirror rather than an import for the reason :func:`_word` already     #
-# gives: ``src.make_manuscript`` imports THIS module for the figure registry    #
+# gives: the reporting layer imports THIS module for the figure registry        #
 # and itself imports python-docx, so importing it back would make rendering a   #
 # PNG depend on a document library and close an import cycle. The STATUS_*      #
 # strings are imported from ``src.eval_models``, so only the per-split GROUPING #
@@ -616,7 +688,7 @@ assert set(DISQUALIFYING) == set(SPLITS), (
 def disqualifying_statuses(split: str) -> frozenset[str]:
     """The convergence verdicts that disqualify an arm on ``split``. Unknown split RAISES.
 
-    Mirrors :func:`src.make_manuscript.disqualifying_statuses`, including its refusal to
+    Mirrors the reporting layer's ``disqualifying_statuses``, including its refusal to
     resolve a split it has no rule for: a split with no entry must fail here rather than
     borrow another split's, which is how a validation gate came to be applied to
     sealed-split numbers. A guard is only as strict as its most forgiving twin.
@@ -938,21 +1010,29 @@ FOREST_OCCLUSION = (
     "the table because it is the condition most favourable to the model, and it does not "
     "license a ranking either: the anatomic conditions were not adjusted for multiplicity, "
     "and the zero-fill version of the same condition crosses zero.")
+# R2.2. The border-band-only control used to be a second row in this block, drawn off
+# scale with its AUROC printed beside it. On the page that reads as a leakage test on an
+# input the pipeline had already zeroed, whatever the caption says next to it. The control
+# is now withdrawn rather than qualified: the row leaves the panel, the number leaves the
+# caption and leaves Supplementary Table S3, and what the caption states instead is WHY
+# the control cannot answer the question it was pre-specified to answer.
 FOREST_CONTROLS = (
-    "The two rows in the shaded block are pipeline checks and not leakage tests. The "
+    "The row in the shaded block is a pipeline check and not a leakage test. The "
     "preprocessing pipeline already zeroes the outer {border_px} pixels, so re-zeroing that "
-    "band leaves {forest_border_identical} of {forest_occl_n} patients bit-identical, and an "
-    "input consisting of the band alone is a degenerate image on which "
-    "{forest_degenerate_tied} patients receive one identical risk and only "
-    "{forest_degenerate_distinct} distinct risks exist; its value of "
-    "{forest_degenerate_auroc} is the discrimination of a near-constant predictor and says "
-    "nothing about burned-in text. The evidence about text is the two widened bands and the "
-    "residual-marker row, all of which perturb pixels that do carry signal and all of which "
-    "are upper bounds.")
+    "band leaves {forest_border_identical} of {forest_occl_n} patients bit-identical, which "
+    "shows the perturbation path is exact. The pre-specified border-band-only control is "
+    "not drawn and is withdrawn from the paper: that band is already zero, so supplying it "
+    "alone hands the network a near-constant input, and the discrimination that follows "
+    "measures the destruction of the input rather than anything about burned-in text. The "
+    "evidence about text is the two widened bands and the residual-marker row, all of which "
+    "perturb pixels that do carry signal and all of which are upper bounds.")
+# R2.4. The deviation NUMBERS leave the captions. A reader holding the paper cannot
+# resolve "D35", and the register that defines it is supplementary. The DISCLOSURE stays,
+# in words, and names the register so the numbered entry is still findable.
 FOREST_POSTHOC = (
     "The single-view contrasts, the view-withholding rows and the occlusion rows are post "
-    "hoc analyses of an already-read split and are reported as exploratory (deviations D35 "
-    "and D36).")
+    "hoc analyses of an already-read split and are reported as exploratory; the deviation "
+    "register carries them.")
 
 CAL_TITLE = ("Calibration at {long_lab} and observed incidence by predicted-risk tertile within "
              "Kellgren-Lawrence stratum")
@@ -980,11 +1060,13 @@ CAL_PANEL_B = (
 CAL_COMPETING = (
     "Death is not ascertainable in this data source, so mortality acts as an unmeasured "
     "competing event and both panels report cause-agnostic risks.")
+# R2.4 again, and for the same reason as FOREST_POSTHOC: the number goes, the disclosure
+# stays in words, and the register is named so the entry is still findable.
 CAL_POSTHOC = (
     "The stratified analysis in Panel B is post hoc on an already-read split and is reported "
-    "as exploratory (deviation D35). The Kellgren-Lawrence grade is itself model inferred, "
-    "so 'beyond the grade' means beyond an automated grade rather than beyond a "
-    "radiologist's reading.")
+    "as exploratory; the deviation register carries it. The Kellgren-Lawrence grade is "
+    "itself model inferred, so 'beyond the grade' means beyond an automated grade rather "
+    "than beyond a radiologist's reading.")
 
 # --------------------------------------------------------------------------- #
 # SUPPLEMENTARY FIGURE CLAUSES                                                  #
@@ -1074,7 +1156,7 @@ _WORDS = ("zero", "one", "two", "three", "four", "five", "six", "seven", "eight"
 def _word(n: int, cap: bool = False) -> str:
     """Spell small integers so no sentence opens with a numeral.
 
-    Mirrors ``src.make_manuscript._word``, deliberately as a local copy: that module imports
+    Mirrors the reporting layer's ``_word``, deliberately as a local copy: that module imports
     THIS one for the figure registry, so importing it back would make the figures depend on
     python-docx and close an import cycle for the sake of thirteen words.
     """
@@ -1247,9 +1329,6 @@ def _v6_caption_context(cfg: Config, split: str) -> dict:
         "forest_arms_total": _word(FOREST_ARMS_TOTAL),
         "forest_occl_n": FOREST_OCCLUSION_N,
         "forest_border_identical": FOREST_BORDER_IDENTICAL,
-        "forest_degenerate_tied": FOREST_DEGENERATE_TIED,
-        "forest_degenerate_distinct": FOREST_DEGENERATE_DISTINCT,
-        "forest_degenerate_auroc": f"{FOREST_DEGENERATE_AUROC:.3f}",
         "forest_meanfill_delta": f"{FOREST_MEANFILL_DELTA:.3f}",
         "forest_meanfill_lo": f"{FOREST_MEANFILL_LO:.3f}",
         "forest_meanfill_hi": f"{FOREST_MEANFILL_HI:.3f}",
@@ -1418,7 +1497,7 @@ class FigureDef:
     """One manuscript figure: its number, its file, its width, its prose and its renderer.
 
     ONE ordered registry, so a figure cannot be renderable but uncaptioned (or captioned but
-    never drawn), and so ``make_manuscript`` orders by ``number`` instead of by a tuple of
+    never drawn), and so the reporting layer orders by ``number`` instead of by a tuple of
     keys it maintains separately. Registering a new figure is one entry appended here.
     """
     key: str
@@ -1435,7 +1514,7 @@ class FigureDef:
 def figures(cfg: Config, split: str) -> dict[str, dict]:
     """The figure registry for one config and one split, ordered by figure number.
 
-    ``src/make_manuscript.py`` calls this for the numbering, titles and captions. The
+    The reporting layer calls this for the numbering, titles and captions. The
     returned mapping carries exactly ``number``, ``filename``, ``width_in``, ``title`` and
     ``caption`` per key, and iterates in figure-number order.
     """
@@ -1864,7 +1943,7 @@ def _split_frame(cfg: Config, mc, split: str, log: logging.Logger | None = None
     the models it describes are still the models on disk.
 
     Three things are enforced here rather than trusted, exactly as in
-    ``src.make_manuscript.load_split_features``:
+    the reporting layer's ``load_split_features``:
 
     * the reader is given :func:`forbid_test_rows`, so on a validation render the sealed rows
       are dropped in the Parquet predicate and never reach memory;
@@ -2158,7 +2237,7 @@ def apply_frozen_recalibration(p: np.ndarray, recal: dict) -> np.ndarray:
 # to outputs/tables/{split}_risk_tertiles.csv. The 5-year incidence in the     #
 # lowest against the highest tertile is the clinically legible number - the    #
 # one a surgeon answers a patient with - so it has to appear in the Results    #
-# prose and not only in a picture. Letting src/make_manuscript.py recover it   #
+# prose and not only in a picture. Letting the reporting layer recover it      #
 # would mean a second patient-level scoring path in the document writer, with  #
 # its own sealed read and its own copy of risk_at_horizon, which could         #
 # silently disagree with the figure printed beside the sentence. That is the   #
@@ -2231,7 +2310,7 @@ def risk_tertiles_output_path(cfg: Config, split: str, out_dir: Path | str | Non
     wrote that table through the config path whatever ``--out-dir`` said. So ``--out-dir``
     was not in fact an isolation: a scratch render into a temporary directory still
     overwrote ``outputs/tables/{split}_risk_tertiles.csv``, which is the file
-    ``src.make_manuscript.risk_tertile_sentence`` reads for the paper's most legible
+    the reporting layer's ``risk_tertile_sentence`` reads for the paper's most legible
     number. A render told to put its output somewhere else must put ALL of its output
     there, or "somewhere else" is not true.
     """
@@ -2243,7 +2322,7 @@ def risk_tertiles_output_path(cfg: Config, split: str, out_dir: Path | str | Non
     # configured location. This renderer moved into the supplementary set at v6 and its
     # out_dir became figures_dir/supplementary; without this branch the repository table
     # would land beside the supplementary PNGs and
-    # src.make_manuscript.risk_tertile_sentence, which reads outputs/tables/, would silently
+    # the reporting layer's risk_tertile_sentence, which reads outputs/tables/, would
     # go on quoting whatever the last real render left behind.
     if Path(out_dir).resolve() in (figures_dir.resolve(),
                                    (figures_dir / SUPPLEMENT_DIRNAME).resolve()):
@@ -2632,7 +2711,7 @@ def nb_arm_is_suppressed(df: pd.DataFrame, arm: str) -> bool | None:
     """Whether the net-benefit table blanked EVERY row of ``arm``; ``None`` if it holds none.
 
     The one-arm form of :func:`nb_suppressed_arms`, and the reading
-    :func:`src.make_manuscript.net_benefit_suppressed` performs on the same file, so the two
+    the reporting layer's ``net_benefit_suppressed`` performs on the same file, so the two
     modules cannot answer differently about the same arm on the same split.
 
     The three-valued return is the point. ``False`` is a POSITIVE statement - this table
@@ -2652,8 +2731,8 @@ def nb_convergence_status(cfg: Config, split: str, arm: str) -> str:
 
     Reads ``outputs/tables/{split}_convergence.csv`` through
     :func:`src.eval_models.split_path` - the same file, resolved the same way, that
-    ``src.make_manuscript`` reads for the same question - and mirrors
-    ``src.make_manuscript.Inputs.arm_status``: the gate writes a row only for an arm it
+    the reporting layer reads for the same question - and mirrors
+    the reporting layer's ``Inputs.arm_status``: the gate writes a row only for an arm it
     classified, so no row means no verdict rather than a bad one.
 
     A MISSING table is also no verdict, and that is deliberate rather than lenient.
@@ -2676,7 +2755,7 @@ def decision_curve_decline_reason(cfg: Config, split: str,
                                   df: pd.DataFrame | None = None) -> str:
     """Why figure 4 has no honest render on ``split``, or ``""`` when it has one.
 
-    Mirrors :func:`src.make_manuscript.decision_curve_decline_reason` clause for clause,
+    Mirrors the reporting layer's ``decision_curve_decline_reason`` clause for clause,
     because the two modules answer the same question about the same split and a document
     that omits figure 4 while the renderer draws it (or the reverse) is a contradiction
     rather than a configuration.
@@ -3144,6 +3223,7 @@ def figure1_assets(cfg: Config, key: str = FIG1_CASE_KEY) -> dict:
     the panel's downsampled rendering, not the array the network was given, which is the
     one thing the third and fourth tiles are for.
     """
+    key = _require_figure1_case_key(key)
     from src.preprocess_images import half_column_bounds   # noqa: PLC0415
 
     log = logging.getLogger(MODULE)
@@ -3323,6 +3403,7 @@ def build_figure1_assets(cfg: Config, shard_tar: Path, key: str = FIG1_CASE_KEY)
     command rather than part of a render: it copies ONE 512 px image and a provenance
     record into ``outputs/figures/assets/`` and everything afterwards reads those.
     """
+    key = _require_figure1_case_key(key)
     import io                                      # noqa: PLC0415
     import tarfile                                 # noqa: PLC0415
 
@@ -3501,6 +3582,7 @@ def figure2_cases(cfg: Config) -> list[dict]:
     grade, and the published risk to the precision the caption prints. A case that moved
     fails the render rather than appearing under a caption describing the old one.
     """
+    _require_figure2_case_ids()
     man = _interp_panel_rows(cfg)
     by_id = {str(r["empi_anon"]): r for _, r in man.iterrows()}
     out: list[dict] = []
@@ -3679,11 +3761,16 @@ def render_figure2(cfg: Config, out_dir: Path, split: str) -> Path:
 # band costs. Three things this figure must not do, all of them documented in  #
 # the `note` column of the tables it reads and all of them enforced here:      #
 #                                                                              #
-#  1. It must not present the border-band-only control as a leakage result.    #
-#     The preprocessing pipeline already zeroes that band, so the control      #
-#     input is uniform for 676 of 734 patients and its chance-level AUROC      #
-#     follows by construction. It is drawn in a shaded PIPELINE CHECK block,   #
-#     off scale, with its value written out.                                   #
+#  1. It must not draw the border-band-only control at all. The control is     #
+#     WITHDRAWN under R2.2, not merely captioned as degenerate. The            #
+#     preprocessing pipeline already zeroes that band, so supplying it alone   #
+#     hands the network a near-constant input and the AUROC that follows       #
+#     measures the destruction of the input rather than the model. Drawing it  #
+#     off scale with its value printed still put a leakage-shaped result on    #
+#     the page, which is the reading the reviewer gave it. It is gone from the #
+#     panel, from the caption and from Supplementary Table S3, and it stays in #
+#     interp_occlusion.csv, which is the record of what was run. The           #
+#     `assert off == 0` in `render_figure3` is what keeps it out.              #
 #  2. It must not let the view-withholding rows read as model comparisons.     #
 #     They are a different estimand on a different population (315 patients    #
 #     with a frontal and at least one non-frontal film), and that denominator  #
@@ -3732,10 +3819,14 @@ FOREST_MASKING_ROWS = (
     ("border_62px", "Masked band widened to 62 px"),
     ("border_93px", "Masked band widened to 93 px"),
 )
+# ONE row, not two. The border-band-only control was the second and is withdrawn (R2.2).
+# Re-adding it here fails the import rather than the review.
 FOREST_CONTROL_ROWS = (
     ("occlude_border", "Already-blank band re-zeroed"),
-    ("keep_border_only", "Band only, degenerate input"),
 )
+assert "keep_border_only" not in {c for c, _ in FOREST_CONTROL_ROWS}, (
+    f"{MODULE}: the border-band-only control is withdrawn under R2.2 and figure 3 draws it "
+    "nowhere; it stays in interp_occlusion.csv as the record that it was run")
 FOREST_XLIM = (-0.17, 0.27)
 # Vertical inches per forest row. A forest is one row tall per row; the figure height is
 # therefore arithmetic, not a fraction of the column width - scaling it by width_in makes a
@@ -3824,28 +3915,26 @@ def forest_rows(cfg: Config, split: str) -> tuple[list[dict], list[dict]]:
             assert int(r["n_patients"]) == FOREST_OCCLUSION_N, (
                 f"{MODULE}: occlusion condition {cond!r} rests on {int(r['n_patients'])} "
                 f"patients and the caption states {FOREST_OCCLUSION_N}")
+            # No drawn row may be a degenerate perturbation. The only one that ever was,
+            # the border-band-only control, is withdrawn (R2.2), and the square marker that
+            # used to single it out went with it, so a new degenerate row would draw as an
+            # ordinary one. It has to fail here instead.
+            assert int(r["n_max_tied_risk"]) == 1, (
+                f"{MODULE}: drawn condition {cond!r} ties {int(r['n_max_tied_risk'])} "
+                "patients on one identical risk, which makes it a degenerate perturbation "
+                "and not a measurement; figure 3 draws no degenerate row")
             b_rows.append({"label": label, "colour": colour,
                            "est": float(r["delta_auroc"]), "lo": float(r["delta_auroc_lo"]),
                            "hi": float(r["delta_auroc_hi"]), "n": int(r["n_patients"]),
-                           "shade": colour == "control",
-                           "degenerate": int(r["n_max_tied_risk"]) > 1})
+                           "shade": colour == "control"})
 
-    # The four numbers the pipeline-check clause states, checked against the table that
-    # carries them rather than against this module's memory of them.
+    # The one number the pipeline-check clause still states, checked against the table that
+    # carries it rather than against this module's memory of it. The other three anchors
+    # belonged to the withdrawn border-band-only control and left the caption with it (R2.2).
     ident = _one_row(occl, {"arm": INTERP_ARM, "condition": "occlude_border"}, "border check")
-    deg = _one_row(occl, {"arm": INTERP_ARM, "condition": "keep_border_only"}, "band only")
     assert int(ident["n_identical_to_baseline"]) == FOREST_BORDER_IDENTICAL, (
         f"{MODULE}: re-zeroing the band leaves {int(ident['n_identical_to_baseline'])} "
         f"patients bit-identical and the caption states {FOREST_BORDER_IDENTICAL}")
-    assert int(deg["n_max_tied_risk"]) == FOREST_DEGENERATE_TIED, (
-        f"{MODULE}: the degenerate control ties {int(deg['n_max_tied_risk'])} patients on one "
-        f"risk and the caption states {FOREST_DEGENERATE_TIED}")
-    assert int(deg["n_distinct_risk"]) == FOREST_DEGENERATE_DISTINCT, (
-        f"{MODULE}: the degenerate control produces {int(deg['n_distinct_risk'])} distinct "
-        f"risks and the caption states {FOREST_DEGENERATE_DISTINCT}")
-    assert abs(float(deg["auroc_5y"]) - FOREST_DEGENERATE_AUROC) < 5e-4, (
-        f"{MODULE}: the degenerate control scores {float(deg['auroc_5y']):.4f} and the "
-        f"caption states {FOREST_DEGENERATE_AUROC}")
     _assert_occlusion_exceptions(occl)
     return a_rows, b_rows
 
@@ -3909,8 +3998,9 @@ def _forest_panel(ax, rows: list[dict], *, xlim: tuple[float, float], reference:
 
     An estimate outside ``xlim`` is drawn as an arrow at the axis edge with its value
     still printed in the right-hand column, never clipped to the edge and never silently
-    dropped: the one row this happens to is the degenerate control, and a reader has to be
-    able to see both that it is off the scale and what it is.
+    dropped. No row of figure 3 falls outside the scale any more: the only one that did was
+    the border-band-only control, withdrawn under R2.2. :func:`render_figure3` asserts the
+    returned count is zero, so this branch is now a tripwire and not a drawing style.
     """
     y, off = 0.0, 0
     ticks: list[float] = []
@@ -3930,7 +4020,7 @@ def _forest_panel(ax, rows: list[dict], *, xlim: tuple[float, float], reference:
         if xlim[0] <= est <= xlim[1]:
             ax.plot([max(lo, xlim[0]), min(hi, xlim[1])], [y, y], color=colour,
                     linewidth=1.0, solid_capstyle="butt", zorder=3)
-            ax.plot([est], [y], marker="s" if row.get("degenerate") else "o", color=colour,
+            ax.plot([est], [y], marker="o", color=colour,
                     markersize=3.6, markerfacecolor="white", markeredgewidth=0.9, zorder=4)
         else:
             off += 1
@@ -3975,9 +4065,10 @@ def render_figure3(cfg: Config, out_dir: Path, split: str) -> Path:
                       xlabel=f"IPCW {long_adj} AUROC")
         off = _forest_panel(ax_b, b_rows, xlim=FOREST_XLIM, reference=0.0,
                             xlabel=f"Difference in IPCW {long_adj} AUROC")
-        assert off == 1, (
-            f"{MODULE}: figure 3 drew {off} rows off the difference scale, expected exactly "
-            "one (the degenerate border-band-only control)")
+        assert off == 0, (
+            f"{MODULE}: figure 3 drew {off} rows off the difference scale and every drawn "
+            "row has to be on it; the only row that ever fell outside was the "
+            "border-band-only control, withdrawn under R2.2")
         for ax, letter in ((ax_a, "A"), (ax_b, "B")):
             ax.text(0.0, 1.0, letter, transform=ax.transAxes, fontsize=PANEL_LETTER_PT,
                     fontweight="bold", ha="right", va="bottom")
@@ -4082,8 +4173,8 @@ def calibration_decline_reason(split: str) -> str:
     the sealed split's 707 patients and 98 events under a validation caption. That is the
     one thing the split-aware registry exists to prevent, so the figure declines instead.
 
-    This is also what makes ``make_manuscript.FIGURE_DECLINE_RULES`` correct again. That
-    mapping keyed the decline on ``decision_curve_decline_reason``, written when figure 4
+    This is also what makes the reporting layer's ``FIGURE_DECLINE_RULES`` correct again.
+    That mapping keyed the decline on ``decision_curve_decline_reason``, written when figure 4
     WAS the decision curve; at v6 the decision curve is Supplementary Figure S3 and figure
     4 is this one, so the document side was gating the calibration figure on a different
     figure's protagonist. Both sides now name the same condition.
@@ -4506,8 +4597,8 @@ def _save(fig, out: Path, cfg: Config, width_in: float) -> None:
 # D9, CLOSED 2026-08-11. Figure 2's file was still called                      #
 # ``figure2_discrimination_calibration.png`` - the v5 name, for a figure of     #
 # entirely different content - because                                         #
-# tests/test_make_manuscript.py::test_verify_fires_when_an_image_does_not_      #
-# hash_to_what_was_recorded typed that literal into an assertion and the task   #
+# the reporting layer's own test suite typed that literal into an               #
+# assertion (test_verify_fires_when_an_image_does_not_hash_to_what_was_         #
 # that renamed the figure could not edit that file. It is now                   #
 # ``figure2_representative_findings.png``, and the test reads the name off this #
 # registry instead of typing it, so the two can never disagree again. Every     #
@@ -4533,7 +4624,7 @@ FIGURE_DEFS: tuple[FigureDef, ...] = (
 
 # The supplementary set. S2, S3 and S4 are the v5 main figures 1, 4 and 3, rendered by the
 # same functions with the same captions; S1, S5 and S6 are new. They are a SEPARATE
-# registry rather than four more entries above because ``src/make_manuscript.py`` embeds
+# registry rather than four more entries above because the reporting layer embeds
 # and numbers everything :func:`figures` returns, and a supplementary figure in the main
 # registry would be numbered Figure 5 in the body of the paper.
 SUPPLEMENT_DEFS: tuple[FigureDef, ...] = (
@@ -4614,7 +4705,7 @@ def supplement_figures(cfg: Config, split: str) -> dict[str, dict]:
     """The supplementary registry for one config and one split, in figure-number order.
 
     Deliberately a SECOND function rather than a flag on :func:`figures`:
-    ``src.make_manuscript`` calls that one and numbers everything it returns, so the two
+    the reporting layer calls that one and numbers everything it returns, so the two
     sets must not be reachable through one call.
     """
     ctx = caption_context(cfg, split)
@@ -4664,7 +4755,7 @@ FIGURES: dict[str, dict] = _default_figures()
 # exclusion box reading "Sealed test split, never read" - and a validation      #
 # render of it sitting in manuscript.figures_dir is indistinguishable, to       #
 # anything downstream, from the sealed-split render of the same filename.       #
-# ``src/make_manuscript.py`` does not draw figures; it embeds whatever bytes    #
+# The reporting layer does not draw figures; it embeds whatever bytes           #
 # are already there. So a val-era PNG left behind by an earlier render is       #
 # embedded, unremarked, in a document whose Results report the sealed split,    #
 # and every self-check in that module passes. That is not hypothetical: it is   #
@@ -4869,7 +4960,7 @@ def render_all(cfg: Config | None = None, *, out_dir: Path | str | None = None,
 
     A PROVENANCE MANIFEST, :data:`FIGURES_MANIFEST`, is written into the same directory the
     images went into, recording the split, the sealed read's training contract, and the
-    sha256 of every image actually written. ``src/make_manuscript.py`` embeds bytes it did
+    sha256 of every image actually written. The reporting layer embeds bytes it did
     not draw and cannot otherwise tell one split's figure from another's; see the section
     comment above :func:`build_manifest`. Because it is written into the RESOLVED output
     directory, a scratch ``--out-dir`` render describes its own PNGs and never touches the
@@ -4889,7 +4980,7 @@ def render_supplement(cfg: Config | None = None, *, out_dir: Path | str | None =
     """Render the supplementary figures S1-S6 into ``manuscript.figures_dir/supplementary``.
 
     A separate entry point with a separate manifest, for the same reason
-    :func:`supplement_figures` is a separate function: ``src/make_manuscript.py`` embeds and
+    :func:`supplement_figures` is a separate function: the reporting layer embeds and
     numbers everything the MAIN registry returns, and a supplementary figure that could
     reach it would be numbered Figure 5 in the body of the paper.
     """
@@ -4933,7 +5024,7 @@ def write_submission_bundle(cfg: Config, split: str,
     lines = ["# v6 submission figure bundle", "",
              "Copies of the rendered figures, named by figure number. The authoritative",
              "images are the ones in `outputs/figures/manuscript/`, which the provenance",
-             "manifest and `src/make_manuscript.py` resolve; these copies exist so an",
+             "manifest and the reporting layer resolve; these copies exist so an",
              "upload carries a filename that matches its number and its content.", "",
              "| Bundle file | Repository file | sha256 |", "|---|---|---|"]
     n = 0

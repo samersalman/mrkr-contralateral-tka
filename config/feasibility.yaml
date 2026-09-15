@@ -915,15 +915,32 @@ crop_qa:
 model_image:
   # Changed from convnext_tiny on 2026-07-28 (see D28). The original value carried the note
   # "PRE-SPECIFIED; no architecture tournament", and that is exactly what this change gives
-  # up. It is made on evidence, not on a leaderboard: on THIS cohort ConvNeXt-Tiny never
-  # fitted the training data at all (best training NLL 0.587 against a base rate of 0.610,
-  # a 3.7% fall, and 0.02% for the frontal-only arms), while DenseNet121 on the identical
-  # frontal crops reached 0.350, a 42.6% fall. Underfitting at 3.7% leaves nothing to
-  # regularise; overfitting at 42.6% is a solvable problem. Raising the head learning rate
-  # tenfold did not rescue ConvNeXt: it oscillated around the base rate instead of sitting
-  # on it. Likely cause is BatchNorm, which conditions optimisation on a small cohort in a
-  # way ConvNeXt's LayerNorm does not, compounded by feeding 512px crops to a backbone
-  # pretrained at 224px.
+  # up. It is made on evidence, not on a leaderboard: on THIS cohort ConvNeXt-Tiny barely
+  # moved off its starting training loss, while DenseNet121 on the identical frontal crops
+  # fitted the training data. Everything that reproduces comes from one file,
+  # outputs/tables/train_history.csv, and it is this. The 5-seed mean of each seed's
+  # MINIMUM training NLL is 0.607128 for the convnext_tiny arm (its key,
+  # r1_densenet_frontal, is a misnomer) and 0.371118 for m2_frontal. Measured against each
+  # arm's own mean FIRST-EPOCH training NLL in the same table, 0.611804 and 0.612705, that
+  # is a fall of 0.76% for ConvNeXt-Tiny against 39.4% for DenseNet121, on the same
+  # patients, the same crops and the same view. Underfitting at 0.76% leaves nothing to
+  # regularise; overfitting at 39.4% is a solvable problem.
+  #
+  # WITHDRAWN 2026-09-04, on review for the peer-review revision. D28's remaining figures
+  # have NO surviving artifact anywhere in this repository, and are quoted here only so a
+  # reader who met them elsewhere can see they were retracted rather than quietly deleted:
+  # a ConvNeXt best training NLL of "0.587" against a base rate of "0.610", a fall of
+  # "3.7%", and "0.02% for the frontal-only arms"; a DenseNet121 training NLL of "0.350",
+  # a "42.6% fall". None of those five figures appears in train_history.csv or in any other
+  # file in this repository, and the run that produced them was not preserved. Nothing in the manuscript may cite them. D28's claim that raising the head
+  # learning rate tenfold failed to rescue ConvNeXt, and the per-epoch and gradient-norm
+  # evidence offered for it, are unbacked in the same way and are withdrawn with them.
+  #
+  # The mechanism offered below therefore remains a HYPOTHESIS that was never tested: that
+  # BatchNorm conditions optimisation on a small cohort in a way ConvNeXt's LayerNorm does
+  # not, and that feeding 512px crops to a backbone pretrained at 224px compounds it. Both
+  # are axes of the staged sweep in src/sweep_convnext.py, which is what reviewer 2's first
+  # comment asks for and what should have been run before this key was changed.
   architecture: "densenet121"
   pretrained: "imagenet"
   shared_encoder_across_views: true
@@ -948,15 +965,40 @@ model_image:
   # attention pool) trains at lr * head_lr_mult. One rate for both is why the encoder
   # crawled: the head starts at head_init_scale of its normal magnitude, so it contributes
   # almost nothing until it grows, and every gradient reaching the encoder is scaled by
-  # that same factor. The primary fusion arm fell only 3.7% below the base-rate TRAINING
-  # loss before early stopping, i.e. it never fitted the data at all.
+  # that same factor. D28's supporting figure for this, that "the primary fusion arm fell
+  # only 3.7% below the base-rate TRAINING loss before early stopping", is WITHDRAWN
+  # 2026-09-04: no surviving artifact carries it. What reproduces is above: the
+  # convnext_tiny arm falls 0.76% from its own mean first-epoch training NLL while the
+  # densenet121 arm falls 39.4% from its own, on identical frontal crops
+  # (outputs/tables/train_history.csv).
   head_lr_mult: 10.0
   head_init_scale: 0.1
   # Gradual unfreezing: head-only for the first N epochs, then the backbone thaws. Attacks
   # both failure modes at once. It stops a randomly initialised head from dragging the
   # backbone before it has learned anything, and it limits how far the backbone can
-  # memorise, which is the failure DenseNet121 showed (validation NLL ended 0.239 above
-  # its own minimum while training NLL fell to 0.350).
+  # memorise, which is the failure DenseNet121 showed: on m2_frontal the validation NLL
+  # ends a mean 0.157 ABOVE its own minimum (0.581264 rising to 0.737855) while the
+  # training NLL falls to 0.371118, and on m3_image the same gap is 0.360. D28's version of
+  # this sentence quoted "0.239" and "0.350"; both are WITHDRAWN 2026-09-04 as unbacked,
+  # and the numbers here are recomputed from outputs/tables/train_history.csv.
+  #
+  # 0.157 or 0.172? Both, and the estimator is not in dispute. There is exactly ONE
+  # definition of this quantity in the repository, src.eval_models.convergence_diagnostics:
+  # per seed, the LAST epoch's validation NLL minus that seed's own minimum, averaged over
+  # the five seeds. What differs is the vintage of the input.
+  #   outputs/tables/val_convergence.csv and val_comparisons.csv say 0.172357 for m2_frontal.
+  #   outputs/tables/test_convergence.csv says 0.156591, and so does the estimator applied
+  #   to the train_history.csv that ships in this tree today.
+  # The two renders differ for m2_frontal and m0d_clinical and for NO other arm: m3_image
+  # agrees at 0.360103 and m4_fusion at 0.181838 to six decimals in both. The reason is on
+  # disk. mrkr_trained_artifacts-v2.tar.gz carries the older train_history.csv, and it
+  # reproduces 0.172357 exactly; m2_frontal seed 20250720 was rerun afterwards (19 epochs
+  # became 15, 13 of its shared rows changed value), and the current file reproduces
+  # 0.156591 exactly. So val_comparisons.csv's suppression note quotes the superseded
+  # history for this one arm. 0.157 is the figure that reproduces from the shipped table
+  # and is the one this comment, and any document quoting it, must use. Regenerating
+  # val_convergence.csv would move its note to 0.157; nothing else about the suppression
+  # changes, because both values are far above the 0.10 ceiling.
   freeze_encoder_epochs: 3
   dropout: 0.3                           # was 0.2; DenseNet121 has capacity to spare here
   weight_decay: 0.05                     # was 0.01, for the same reason
@@ -1020,6 +1062,11 @@ model_image:
     stages:
       stage1: ["m0d_clinical", "m1_klg", "m4_fusion", "m3_image"]
       stage2: ["m2_frontal", "m4_frontal", "r1_densenet_frontal"]
+      # Added for the peer-review revision (reviewer 1, comment 2: "add at least one
+      # architecture that converges"). A SEPARATE stage rather than a fourth entry in
+      # stage2, so `--stage stage3_revision` cannot re-enter and overwrite the arms whose
+      # results the v6 manuscript already reports.
+      stage3_revision: ["r2_resnet50_frontal"]
     arms:
       m0d_clinical:
         {mode: "clinical_only", views: ["frontal", "lateral", "sunrise"], design: "m0",
@@ -1044,6 +1091,26 @@ model_image:
       r1_densenet_frontal:
         {mode: "image_only", views: ["frontal"], design: "m0",
          arch: "convnext_tiny", label: "R1 ConvNeXt-Tiny frontal-only robustness (section 25)"}
+      # Reviewer 1, comment 2: ConvNeXt-Tiny is the only comparator the paper reports and
+      # it never fitted the training data, so the encoder swap rests on a single failure.
+      # This is the THIRD architecture, chosen because resnet50 was already the one
+      # remaining name in src/train_model.KNOWN_ARCHITECTURES (:205), so the arm costs no
+      # code change and no new pre-specification argument: BatchNorm like densenet121, a
+      # different depth and a different block, ImageNet-pretrained like both others.
+      #
+      # Deliberately mode: image_only on views: [frontal] with design m0 and the same five
+      # seeds and 40 epochs as everything else, i.e. the EXACT configuration of m2_frontal
+      # (densenet121) and r1_densenet_frontal (convnext_tiny). Those two are the A1
+      # baselines the revision reproduces, so the three train-NLL numbers differ in the
+      # encoder and in nothing else.
+      #
+      # Reported on TRAINING NLL (the quantity D28 used to abandon ConvNeXt) and on
+      # VALIDATION discrimination. The sealed test split is not read for this arm:
+      # forbid_test_split above still holds and src/train_model.py implements no sealed
+      # path. Post-hoc and exploratory; it is not part of the pre-specified ladder.
+      r2_resnet50_frontal:
+        {mode: "image_only", views: ["frontal"], design: "m0",
+         arch: "resnet50", label: "R2 ResNet-50 frontal-only (revision, R1.2)"}
 
 # ---- Validation evaluation of the model ladder (src/eval_models.py) ---------
 # The test split is NOT read. Everything here is the 371-patient / 54-event

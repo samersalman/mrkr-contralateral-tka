@@ -1,0 +1,3 @@
+arm,n_seeds,train_nll_drop,val_overfit_gap,status,reason
+m3_image,5,0.279122,0.238578,severe_overfit,"validation NLL ends 0.239 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"
+m4_fusion,5,0.276874,0.232985,severe_overfit,"validation NLL ends 0.233 above its own minimum over 5 seeds (ceiling 0.1); the checkpoint is selected on the same validation split it is then scored on, so its metrics are optimistic"

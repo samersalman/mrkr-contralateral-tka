@@ -1027,21 +1027,220 @@ def make_loader(ds, batch_size: int, *, shuffle: bool, seed: int = 0, event_awar
 # =========================================================================== #
 # 9. MODEL (cell 30)                                                          #
 # =========================================================================== #
+#: The set aggregators R1.3 asks to compare. ``attention`` is the pre-specified one
+#: (protocol section 14) and stays the default everywhere, so an unspecified aggregator
+#: reproduces the trained ladder bit for bit.
+#:
+#: ``attention``, ``mean`` and ``max`` are STATE-DICT INTERCHANGEABLE: all three declare
+#: the same ``V``/``U``/``w`` parameters at the same shapes, so an attention-trained
+#: checkpoint loads into any of them with ``strict=True`` and the swap is an
+#: inference-time re-scoring of a frozen network, not a retrain. ``mean`` and ``max``
+#: simply never read those parameters. ``concat`` is different in kind: it widens the
+#: head's input, so it CANNOT reuse a frozen checkpoint and is retrain-only
+#: (see :func:`load_pooled_state_dict`).
+POOLING_CHOICES = ("attention", "mean", "max", "concat")
+DEFAULT_AGGREGATOR = "attention"
+
+
 class MaskedAttentionPool(_NNModule):
     """Gated attention over a padded set. Padded slots are -inf BEFORE the softmax."""
 
-    def __init__(self, dim: int, hidden: int = 128):
+    def __init__(self, dim: int, hidden: int = 128, n_views: int | None = None):
         super().__init__()
+        self.dim, self.out_dim = int(dim), int(dim)
         self.V = nn.Linear(dim, hidden)
         self.U = nn.Linear(dim, hidden)
         self.w = nn.Linear(hidden, 1)
 
-    def forward(self, x, mask):                      # x (B, E, D), mask (B, E) bool
+    def forward(self, x, mask, view_id=None):        # x (B, E, D), mask (B, E) bool
         a = self.w(torch.tanh(self.V(x)) * torch.sigmoid(self.U(x))).squeeze(-1)   # (B, E)
         a = a.masked_fill(~mask, float("-inf"))
         a = torch.softmax(a, dim=1)
         a = torch.nan_to_num(a, nan=0.0)             # a patient with an empty set cannot occur
         return torch.einsum("be,bed->bd", a, x), a
+
+
+class MaskedMeanPool(_NNModule):
+    """Masked mean over a padded set: the ablation's simplest aggregator (R1.3).
+
+    Deliberately carries the SAME ``V``/``U``/``w`` parameters as
+    :class:`MaskedAttentionPool` and never reads them, so an attention-trained checkpoint
+    loads into this module under ``strict=True`` and the ``pool.*`` keys go unused. Dead
+    parameters are the price of a drop-in swap; they receive no gradient, so AdamW skips
+    them and a retrain under this aggregator simply leaves them at initialisation.
+
+    Mask semantics: a masked-out view contributes NOTHING. The denominator counts real
+    slots only, so padding a set to a longer width cannot change the pooled embedding.
+    """
+
+    def __init__(self, dim: int, hidden: int = 128, n_views: int | None = None):
+        super().__init__()
+        self.dim, self.out_dim = int(dim), int(dim)
+        self.V = nn.Linear(dim, hidden)
+        self.U = nn.Linear(dim, hidden)
+        self.w = nn.Linear(hidden, 1)
+
+    def forward(self, x, mask, view_id=None):
+        m = mask.unsqueeze(-1).to(x.dtype)                       # (B, E, 1)
+        n = m.sum(dim=1).clamp_min(1.0)                          # (B, 1) real slots
+        pooled = (x * m).sum(dim=1) / n
+        a = mask.to(x.dtype) / mask.sum(dim=1, keepdim=True).clamp_min(1).to(x.dtype)
+        return pooled, a
+
+
+class MaskedMaxPool(_NNModule):
+    """Masked element-wise max over a padded set (R1.3).
+
+    Padded slots are filled with ``-inf``, NOT with zero. Zero is a legal feature value
+    after the projection, so a zero fill would let a padded slot win the max on any
+    dimension whose real values are all negative, and the pooled embedding would then
+    depend on how many empty slots the batch happened to be padded to. ``-inf`` cannot
+    win, so padding is exactly inert. A patient with an empty set (impossible by
+    construction, protocol section 20 drops them) pools to zeros rather than to ``-inf``.
+
+    Like :class:`MaskedMeanPool` it carries the attention parameters unused, so the frozen
+    ensemble can be re-scored under this aggregator without retraining.
+
+    The returned weights are the share of feature dimensions each element won, which sums
+    to 1 over the real slots and is exactly 0 on the padded ones, so every diagnostic
+    written for the attention weights still holds.
+    """
+
+    def __init__(self, dim: int, hidden: int = 128, n_views: int | None = None):
+        super().__init__()
+        self.dim, self.out_dim = int(dim), int(dim)
+        self.V = nn.Linear(dim, hidden)
+        self.U = nn.Linear(dim, hidden)
+        self.w = nn.Linear(hidden, 1)
+
+    def forward(self, x, mask, view_id=None):
+        keep = mask.unsqueeze(-1).expand_as(x)
+        pooled, arg = x.masked_fill(~keep, float("-inf")).max(dim=1)      # (B, D) each
+        any_real = mask.any(dim=1)                                        # (B,)
+        pooled = torch.where(any_real.unsqueeze(-1), pooled, torch.zeros_like(pooled))
+        a = torch.zeros(x.shape[0], x.shape[1], dtype=x.dtype, device=x.device)
+        a = a.scatter_add(1, arg, torch.ones_like(arg, dtype=x.dtype)) / x.shape[2]
+        return pooled, a * any_real.unsqueeze(-1).to(x.dtype)
+
+
+class MaskedConcatPool(_NNModule):
+    """Per-VIEW concatenation: one fixed block per view, zeros where the view is absent.
+
+    Concatenating the padded slots in their stored order would make the model depend on an
+    arbitrary ordering (the crop order inside a patient carries no meaning), so the blocks
+    are keyed by ``view_id`` instead: view v always lands in block v, duplicates of one
+    view are averaged inside their own block, and a view the patient does not have stays
+    exactly zero. ``view_available`` already tells the head which blocks are real.
+
+    This is the one aggregator that changes ``SurvivalFusionNet.head``'s input width, from
+    ``feat_dim`` to ``n_views * feat_dim``, so it CANNOT load an attention-trained
+    checkpoint and carries no attention parameters to pretend otherwise. It is retrain-only
+    and is scored on VALIDATION; the sealed test split is not read for it.
+    """
+
+    def __init__(self, dim: int, hidden: int = 128, n_views: int | None = None):
+        super().__init__()
+        assert n_views is not None and int(n_views) >= 1, \
+            "concat pooling needs the number of views; the block layout is keyed by view_id"
+        self.dim, self.n_views = int(dim), int(n_views)
+        self.out_dim = self.dim * self.n_views
+
+    def forward(self, x, mask, view_id=None):
+        assert view_id is not None, \
+            "concat pooling needs view_id; SurvivalFusionNet.embed_images passes it"
+        B, E, D = x.shape
+        m = mask.unsqueeze(-1).to(x.dtype)                                # (B, E, 1)
+        idx = view_id.unsqueeze(-1).expand(B, E, D)
+        slots = torch.zeros(B, self.n_views, D, dtype=x.dtype, device=x.device)
+        slots = slots.scatter_add(1, idx, x * m)
+        counts = torch.zeros(B, self.n_views, 1, dtype=x.dtype, device=x.device)
+        counts = counts.scatter_add(1, view_id.unsqueeze(-1), m)
+        pooled = (slots / counts.clamp_min(1.0)).reshape(B, self.n_views * D)
+        a = mask.to(x.dtype) / mask.sum(dim=1, keepdim=True).clamp_min(1).to(x.dtype)
+        return pooled, a
+
+
+#: Aggregator name -> class. One place decides what a name means.
+POOLING_CLASSES = {"attention": MaskedAttentionPool, "mean": MaskedMeanPool,
+                   "max": MaskedMaxPool, "concat": MaskedConcatPool}
+
+
+def make_pool(aggregator: str, dim: int, *, n_views: int, hidden: int = 128):
+    """Build the set aggregator named by ``aggregator``. Unknown names are refused."""
+    name = str(aggregator)
+    assert name in POOLING_CHOICES, (
+        f"unknown aggregator {name!r}; model_image.aggregator must be one of "
+        f"{list(POOLING_CHOICES)}")
+    return POOLING_CLASSES[name](dim, hidden=hidden, n_views=n_views)
+
+
+def load_pooled_state_dict(net, state_dict, *, strict: bool = True):
+    """Load a state dict into ``net``, refusing a genuine shape mismatch with the reason.
+
+    ``mean`` and ``max`` declare the same ``pool.*`` parameters as ``attention`` at the
+    same shapes and never read them, so the load is strict and the swap is an
+    inference-time re-scoring of the SAME frozen weights.
+
+    ``concat`` widens ``SurvivalFusionNet.head``'s input from ``feat_dim`` to
+    ``n_views * feat_dim``, so an ATTENTION-trained checkpoint genuinely cannot be loaded
+    into a concat network and is refused here rather than failing on a shape error three
+    frames deeper.
+
+    The refusal is on the SHAPES, not on the aggregator's name. It used to be on the name,
+    which also refused a concat network loading its OWN concat checkpoint: ``run_arm``
+    reloads every finished seed through :func:`load_seed_model` to compute validation
+    hazards, so the concat arm trained all five seeds and then always died at the reload,
+    unable to complete by construction. Registered as D47.
+    """
+    require_torch()
+    agg = str(getattr(net, "aggregator", DEFAULT_AGGREGATOR))
+    want = net.state_dict()
+    mismatched = {k: (tuple(want[k].shape), tuple(state_dict[k].shape))
+                  for k in want
+                  if k in state_dict and hasattr(want[k], "shape")
+                  and tuple(want[k].shape) != tuple(state_dict[k].shape)}
+    if mismatched:
+        first = ", ".join(f"{k}: net {a} vs checkpoint {b}"
+                          for k, (a, b) in list(mismatched.items())[:3])
+        extra = (" Concatenation changes SurvivalFusionNet.head's input width from feat_dim "
+                 "to n_views * feat_dim, so the head weights have a different shape and the "
+                 "encoder was never trained to feed it. The concat arm of the fusion "
+                 "ablation is RETRAIN-ONLY and is reported on the validation split; mean "
+                 "and max are the two variants that re-score the frozen ensemble."
+                 if agg == "concat" else "")
+        raise AssertionError(
+            f"REFUSED: aggregator {agg!r} cannot load this checkpoint; "
+            f"{len(mismatched)} parameter(s) differ in shape ({first}).{extra}")
+    net.load_state_dict(state_dict, strict=strict)
+    return net
+
+
+def with_aggregator(net, aggregator: str):
+    """A copy of a frozen ``SurvivalFusionNet`` whose pooling is ``aggregator``.
+
+    The weights are not touched: only ``net.pool`` is replaced, and the replacement is
+    loaded from the original pool's state dict, so a difference between two copies is a
+    difference in the pooling function and nothing else. This is the helper the Colab
+    fusion ablation (R1.3) calls on each of the five frozen seeds.
+    """
+    require_torch()
+    import copy as _copy
+
+    name = str(aggregator)
+    assert name in POOLING_CHOICES, f"unknown aggregator {name!r}; have {list(POOLING_CHOICES)}"
+    if name == "concat":
+        raise AssertionError(
+            "REFUSED: 'concat' cannot be swapped onto a frozen network. It widens the "
+            "head's input, so it must be retrained from scratch and reported on validation.")
+    if not getattr(net, "use_image", False):
+        raise AssertionError("this arm has no image branch, so it has no set aggregator")
+    device = next(net.parameters()).device
+    clone = _copy.deepcopy(net).to(device)
+    old = clone.pool.state_dict()
+    clone.pool = make_pool(name, clone.feat_dim, n_views=clone.n_views).to(device)
+    clone.pool.load_state_dict(old)
+    clone.aggregator = name
+    return clone.eval()
 
 
 class SurvivalFusionNet(_NNModule):
@@ -1051,29 +1250,45 @@ class SurvivalFusionNet(_NNModule):
                  mode: str = "fusion", arch: str = "convnext_tiny", pretrained: bool = True,
                  view_emb_dim: int = 32, head_hidden: int = 256, dropout: float = 0.2,
                  base_hazard=None, encode_masked_only: bool = True,
-                 head_init_scale: float = 0.01):
+                 head_init_scale: float = 0.01, aggregator: str = DEFAULT_AGGREGATOR,
+                 drop_path_rate: float = 0.0):
         super().__init__()
         assert mode in ("fusion", "image_only", "clinical_only")
         self.mode, self.n_intervals, self.arch, self.n_views = mode, n_intervals, arch, n_views
+        self.aggregator = str(aggregator)
+        assert self.aggregator in POOLING_CHOICES, (
+            f"unknown aggregator {self.aggregator!r}; have {list(POOLING_CHOICES)}")
         self.encode_masked_only = bool(encode_masked_only)
         self.use_image = mode in ("fusion", "image_only")
         self.use_clinical = mode in ("fusion", "clinical_only")
+        # Stochastic depth is OFF by default and the keyword is not even passed to timm at
+        # 0.0, so the trained ladder's `create_model` call is byte-identical to before this
+        # knob existed. It is here only for the ConvNeXt sweep (src/sweep_convnext.py),
+        # whose stage 2 has drop-path as an axis because ConvNeXt's ImageNet recipe sets it
+        # to 0.1 for n=1.28M and this cohort is n=2,968.
+        self.drop_path_rate = float(drop_path_rate)
         if self.use_image:
-            self.encoder = timm.create_model(arch, pretrained=pretrained, num_classes=0)
+            extra = {"drop_path_rate": self.drop_path_rate} if self.drop_path_rate else {}
+            self.encoder = timm.create_model(arch, pretrained=pretrained, num_classes=0,
+                                             **extra)
             self.feat_dim = int(self.encoder.num_features)
             self.view_emb = nn.Embedding(n_views, view_emb_dim)
             self.proj = nn.Linear(self.feat_dim + view_emb_dim, self.feat_dim)
-            self.pool = MaskedAttentionPool(self.feat_dim)
+            self.pool = make_pool(self.aggregator, self.feat_dim, n_views=n_views)
+            # Only `concat` widens this: attention, mean and max all pool a set of
+            # feat_dim vectors down to one feat_dim vector, so the head, the LayerNorm and
+            # therefore the whole state dict are unchanged and the swap is drop-in.
+            self.pooled_dim = int(self.pool.out_dim)
             # The image embedding is normalised ON ITS OWN, before the concatenation. A single
             # LayerNorm over the concatenated vector would compute its statistics over 768 image
             # dimensions and 13 clinical ones, so the image block would set the scale and the
             # clinical block would be squashed - which would quietly weaken the very contrast
             # this model exists to measure. The clinical vector arrives already standardised on
             # train, and view_available is 0/1, so neither needs one.
-            self.img_norm = nn.LayerNorm(self.feat_dim)
+            self.img_norm = nn.LayerNorm(self.pooled_dim)
         else:
-            self.feat_dim = 0
-        in_dim = (self.feat_dim + n_views if self.use_image else 0) + \
+            self.feat_dim = self.pooled_dim = 0
+        in_dim = (self.pooled_dim + n_views if self.use_image else 0) + \
                  (n_clinical if self.use_clinical else 0)
         assert in_dim > 0, "a model with neither branch has no inputs"
         self.head = nn.Sequential(
@@ -1081,11 +1296,21 @@ class SurvivalFusionNet(_NNModule):
             nn.Dropout(dropout), nn.Linear(head_hidden, n_intervals))
         if base_hazard is not None:
             # The bias starts the model at the marginal hazard, which is right. Shrinking the
-            # final WEIGHT also scales every gradient reaching the encoder by the same factor,
-            # so at 0.01 with a single learning rate the backbone barely moves: the primary
-            # fusion arm fell only 3.7% below the base-rate training loss before early
-            # stopping. The factor is configurable so that damping can be traded against
-            # learning rate rather than silently fixed.
+            # final WEIGHT also scales every gradient reaching the encoder by the same
+            # factor, so at 0.01 with a single learning rate the backbone barely moves.
+            #
+            # D28's supporting figure for that, "the primary fusion arm fell only 3.7% below
+            # the base-rate training loss before early stopping", is WITHDRAWN 2026-09-04
+            # and must not be quoted: no artifact in this repository carries it, the run
+            # that produced it was not preserved, and config/feasibility.yaml records the
+            # withdrawal beside the head_init_scale key. It is named here rather than
+            # deleted so that a reader who met it elsewhere sees it retracted.
+            #
+            # What reproduces, from outputs/tables/train_history.csv under the settings this
+            # file now ships (head_init_scale 0.1, head_lr_mult 10, three frozen epochs):
+            # m4_fusion's mean first-epoch training NLL is 0.605495 and the 5-seed mean of
+            # each seed's minimum is 0.324228, a fall of 46.5%. The factor is configurable
+            # so that damping can be traded against learning rate rather than silently fixed.
             b = torch.as_tensor(base_hazard, dtype=torch.float32).clamp(1e-4, 1 - 1e-4)
             with torch.no_grad():
                 self.head[-1].bias.copy_(torch.log(b / (1 - b)))
@@ -1118,7 +1343,7 @@ class SurvivalFusionNet(_NNModule):
             f = self.encoder(to_model_input(flat)).reshape(B, E, self.feat_dim)
         f = self.proj(torch.cat([f, self.view_emb(view_id)], dim=-1))
         f = f * mask.unsqueeze(-1)                    # padded rows carry no gradient
-        return self.pool(f, mask)
+        return self.pool(f, mask, view_id)
 
     def forward(self, batch, return_attention: bool = False):
         parts, attn = [], None
@@ -1162,7 +1387,24 @@ class TrainSettings:
         assert int(mi["survival_head"]["n_intervals"]) == N_INTERVALS
         assert int(mi["survival_head"]["interval_months"]) == 6
         assert str(mi["pretrained"]) == "imagenet" and bool(mi["shared_encoder_across_views"])
-        assert str(mi["aggregator"]) == "attention"
+        # Protocol section 14 pre-specifies the attention set-aggregator, and it remains the
+        # DEFAULT: an omitted or unchanged key resolves to "attention", so the trained ladder
+        # and its contract hash are bit-identical to before this key became a choice. The
+        # choice exists because R1.3 asks for the fusion ablation (attention vs mean vs max
+        # vs concat); anything outside POOLING_CHOICES is still refused outright, and any
+        # value other than the pre-specified one is exploratory and warned about below.
+        self.aggregator = str(mi.get("aggregator", DEFAULT_AGGREGATOR))
+        assert self.aggregator in POOLING_CHOICES, (
+            f"unknown aggregator {self.aggregator!r}; model_image.aggregator must be one of "
+            f"{list(POOLING_CHOICES)}")
+        if self.aggregator != DEFAULT_AGGREGATOR:
+            warnings.warn(
+                f"aggregator is {self.aggregator!r}, not the pre-specified "
+                f"{DEFAULT_AGGREGATOR!r} (protocol section 14). This run is part of the "
+                f"post-hoc fusion ablation and must be reported as exploratory. 'concat' "
+                f"additionally changes the head's input width, so it cannot reuse a frozen "
+                f"checkpoint and is reported on validation only.",
+                stacklevel=2)
         # Protocol section 14 pre-specifies convnext_tiny. That is no longer a hard stop,
         # because on this cohort it never fitted the training data (D28), but departing
         # from it costs the "no architecture tournament" guarantee and must be visible in
@@ -1236,7 +1478,7 @@ class TrainSettings:
         """The knobs a checkpoint is only allowed to resume under (cell 35)."""
         return {
             "pretrained": "imagenet", "shared_encoder": True,
-            "view_embedding_dim": self.view_emb_dim, "aggregator": "attention",
+            "view_embedding_dim": self.view_emb_dim, "aggregator": self.aggregator,
             "n_intervals": N_INTERVALS, "interval_days": INTERVAL_DAYS,
             "loss": "censoring_aware_nll", "optimizer": "adamw", "lr": self.lr,
             "head_lr_mult": self.head_lr_mult, "head_init_scale": self.head_init_scale,
@@ -1409,7 +1651,8 @@ def train_one_seed(arm: str, seed: int, *, spec: dict, train_ds, val_ds, setting
                               view_emb_dim=settings.view_emb_dim,
                               base_hazard=base_hazard_from(train_ds),
                               head_init_scale=settings.head_init_scale,
-                              dropout=settings.dropout).to(device)
+                              dropout=settings.dropout,
+                              aggregator=settings.aggregator).to(device)
     opt = torch.optim.AdamW(param_groups(model, settings), lr=settings.lr,
                             weight_decay=settings.weight_decay)
     loader = make_loader(train_ds, settings.micro_batch_size, shuffle=True, seed=seed,
@@ -1482,8 +1725,14 @@ def train_one_seed(arm: str, seed: int, *, spec: dict, train_ds, val_ds, setting
 
 
 def load_seed_model(arm: str, seed: int, *, spec: dict, n_clinical: int, settings: TrainSettings,
-                    device, contract_hash: str):
-    """Rebuild the BEST epoch of one finished seed. Refuses an unfinished or foreign checkpoint."""
+                    device, contract_hash: str, aggregator: str | None = None):
+    """Rebuild the BEST epoch of one finished seed. Refuses an unfinished or foreign checkpoint.
+
+    ``aggregator`` defaults to the one the checkpoint was trained under, so every existing
+    caller is unchanged. Passing ``"mean"`` or ``"max"`` rebuilds the SAME frozen weights
+    behind a different set aggregator, which is the R1.3 fusion ablation; ``"concat"`` is
+    refused by :func:`load_pooled_state_dict` because it changes the head's input width.
+    """
     require_torch()
     ck = torch.load(ckpt_path(settings.ckpt_dir, arm, seed), map_location="cpu",
                     weights_only=False)
@@ -1492,8 +1741,10 @@ def load_seed_model(arm: str, seed: int, *, spec: dict, n_clinical: int, setting
     assert ck.get("design") == spec["design"], f"{arm} seed {seed} used a different design"
     net = SurvivalFusionNet(n_intervals=N_INTERVALS, n_clinical=n_clinical,
                             n_views=len(settings.views), mode=spec["mode"], arch=spec["arch"],
-                            pretrained=False, view_emb_dim=settings.view_emb_dim)
-    net.load_state_dict(ck["best_model"])
+                            pretrained=False, view_emb_dim=settings.view_emb_dim,
+                            aggregator=(settings.aggregator if aggregator is None
+                                        else str(aggregator)))
+    load_pooled_state_dict(net, ck["best_model"])
     return net.to(device).eval(), ck
 
 
@@ -1726,10 +1977,219 @@ def write_seed_variability(path: Path, summaries: list[dict]) -> None:
     _merge_csv(Path(path), df, SEED_VARIABILITY_COLUMNS)
 
 
+#: Files whose CONTENT is the record of the single sealed read. Nothing added for the
+#: revision (the ConvNeXt sweep, the ResNet-50 arm, the fusion ablation) may write one.
+#: ``src.eval_models.assert_sealed_read_is_recorded`` compares the training-contract hash
+#: these two carry, and REFUSES to render the sealed results if they diverge, so a stray
+#: write here does not corrupt a number: it makes the paper unrebuildable.
+FROZEN_ARTIFACTS = ("train_arms.json", "test_scoring.json")
+#: The same two names case-folded. The repository lives on a case-insensitive filesystem,
+#: so ``TRAIN_ARMS.JSON`` is the same file and must meet the same refusal.
+_FROZEN_ARTIFACT_NAMES = frozenset(n.casefold() for n in FROZEN_ARTIFACTS)
+
+
+def write_target_names(path) -> tuple[str, ...]:
+    """Every filename a write to ``path`` could actually land on, deduplicated.
+
+    Comparing ``Path.name`` against :data:`FROZEN_ARTIFACTS` misses three ways a write
+    reaches a frozen file, all three reachable in this repository:
+
+    * CASE. The project lives on APFS, which is case-insensitive by default, so
+      ``TRAIN_ARMS.JSON`` opens the same inode as ``train_arms.json`` while comparing
+      unequal to it. Callers therefore case-fold before they compare.
+    * SYMLINKS. ``Path.name`` is the name of the LINK, not of its target, so a link to the
+      sealed file (or a link anywhere along its parents) only reveals itself after
+      ``Path.resolve()``.
+    * HARD LINKS, and any other second name for the same inode. Neither of the above sees
+      those, so when the target already exists it is compared with ``os.path.samefile``
+      against the frozen names in its own directory.
+
+    Resolution is best-effort by design: a path that does not exist yet, a broken link or
+    an unreadable parent must not turn the guard into a crash, because the guard's job is
+    to refuse rather than to be right about the filesystem. Whatever it cannot resolve it
+    still compares by name.
+    """
+    p = Path(path)
+    names = [p.name]
+    try:
+        resolved = p.resolve()
+    except OSError:                     # a loop, an unreadable parent, a broken link
+        resolved = None
+    if resolved is not None:
+        names.append(resolved.name)
+    for probe in (x for x in (p, resolved) if x is not None):
+        for frozen in FROZEN_ARTIFACTS:
+            try:
+                if os.path.samefile(probe, probe.parent / frozen):
+                    names.append(frozen)
+            except OSError:             # either side absent, or not readable
+                continue
+    return tuple(dict.fromkeys(names))
+
+
+def assert_not_frozen_artifact(path, *, what: str = "output") -> Path:
+    """Refuse to open a frozen or sealed artifact for writing. No override.
+
+    The guard the revision modules route every write through: the ConvNeXt sweep, the
+    fusion ablation, the outcome audit and anything added after them have no legitimate
+    reason to write either frozen file, so for them the refusal is absolute.
+
+    ``src/train_model.py``'s own :func:`write_train_arms` is the one function that may ever
+    write ``train_arms.json``, so it takes the version below with an explicit opt-in
+    instead: :func:`assert_frozen_write_is_deliberate`.
+
+    This raises rather than asserting. ``python -O`` strips ``assert`` outright, and this
+    function is the ONLY write guard standing in front of ``src/sweep_convnext.py`` and the
+    fusion ablation in ``src/eval_models.py``, so under ``-O`` an optimised interpreter
+    would have silently removed the whole protection. Comparison goes through
+    :func:`write_target_names`, which case-folds and resolves, because the filesystem this
+    runs on is case-insensitive and a symlink is not the file it names.
+    """
+    p = Path(path)
+    names = write_target_names(p)
+    hit = next((n for n in names if n.casefold() in _FROZEN_ARTIFACT_NAMES), None)
+    if hit is not None:
+        via = "" if hit == p.name else f" (which resolves to {hit})"
+        raise AssertionError(
+            f"REFUSED: {what} would write {p.name}{via}, which records the single sealed "
+            f"read. src.eval_models.assert_sealed_read_is_recorded compares the "
+            f"training-contract hash in {FROZEN_ARTIFACTS[0]} and {FROZEN_ARTIFACTS[1]} "
+            f"and fails every sealed render if they diverge. Write to a new filename "
+            f"instead.")
+    sealed = next((n for n in names
+                   if n.casefold().startswith(f"{SEALED_SPLIT}_".casefold())), None)
+    if sealed is not None:
+        raise AssertionError(
+            f"REFUSED: {what} would write {p.name}"
+            f"{'' if sealed == p.name else f' (which resolves to {sealed})'}, "
+            f"a sealed-split artifact")
+    return p
+
+
+def assert_frozen_write_is_deliberate(path, *, allow: bool = False,
+                                      what: str = "this run") -> Path:
+    """Overwriting a frozen artifact is refused BY DEFAULT and needs an explicit opt-in.
+
+    Why this is structural rather than a flag. The protection that used to stand between an
+    ordinary training run and the sealed record was :func:`assert_contract_hash_unmoved`,
+    which compares CONTENT: it fires only when the config's contract hash differs from the
+    one already recorded. Today it does fire, because ``config/feasibility.yaml`` yields
+    ``6bce6c8e26c0ab0d`` where both artifacts carry ``4b862b5ecb947314``.
+
+    That difference is NOT drift, and an earlier version of this docstring was wrong to
+    call it that and wrong to recommend repairing the config. Deviation D44 and
+    ``revision/HALT.md`` record the evidence. ``notebooks/train_and_score_colab.ipynb``
+    instructs the operator, verbatim, to pass ``GRAD_ACCUM = 4`` and ``NUM_WORKERS = 2``
+    "so the contract hash comes out as ``4b862b5ecb947314``", and passes them on the
+    command line as ``--grad-accum`` / ``--num-workers``. D26's Original line, written the
+    day before the earliest preserved Colab run, records the config as
+    ``grad_accum_steps: 1`` and ``num_workers: 4``, and it still reads 1 and 4. Both
+    archived tarballs carry 4 and 2 inside their own ``training_contract`` blocks. So the
+    config never reproduced the sealed contract, it was never expected to, and there is no
+    moment at which it moved.
+
+    What follows for anyone tempted to "repair" it: ``grad_accum_steps`` and
+    ``num_workers`` are both keys of :meth:`TrainSettings.training_contract`, so editing
+    either MOVES A VALUE INSIDE THE TRAINING CONTRACT the sealed read was performed under.
+    That is a further protocol deviation and has to be registered as one in
+    ``outputs/protocol_deviations.md`` before it is done, never done silently as a tidy-up.
+    It is also the state this guard exists for: once the config yields
+    ``4b862b5ecb947314``, a plain ``--stage stage3_revision`` with no ``--train-arms-out``
+    would rewrite ``derived-data/cohort/train_arms.json`` in place with a matching hash and
+    no complaint, and ``assert_sealed_read_is_recorded`` would still pass, because it
+    compares the two artifacts against EACH OTHER rather than against the config. Nothing
+    anywhere would say that the record of the single sealed read had been replaced by the
+    record of a later run.
+
+    So the shape of the file, not the value inside it, is what is guarded here: a write to
+    a name in :data:`FROZEN_ARTIFACTS` is refused unless the caller has said in as many
+    words that overwriting the frozen record is what it means to do. The one legitimate
+    case is deliberately re-sealing after a full re-run of the ladder AND a new sealed read,
+    which moves ``test_scoring.json`` in the same session; that is a protocol deviation and
+    the message says so. Every other caller redirects with ``--train-arms-out``.
+    """
+    p = Path(path)
+    if allow or not any(n.casefold() in _FROZEN_ARTIFACT_NAMES
+                        for n in write_target_names(p)):
+        return p
+    raise AssertionError(
+        f"REFUSED: {what} would overwrite {p}, which records the single sealed read.\n"
+        f"  {FROZEN_ARTIFACTS[0]} and {FROZEN_ARTIFACTS[1]} carry the training-contract "
+        f"hash that read was performed under, and src.eval_models."
+        f"assert_sealed_read_is_recorded compares the two. Replacing one of them with the "
+        f"record of a later run cannot be detected by that check, because it compares them "
+        f"against each other and not against the config, so the manuscript would fail to "
+        f"rebuild, or rebuild against a record that is no longer the sealed one, with "
+        f"nothing to say when it changed.\n"
+        f"  To train a revision arm, which is almost certainly what you want, pass\n"
+        f"      --train-arms-out derived-data/cohort/train_arms_revision.json\n"
+        f"  To deliberately re-seal, pass --overwrite-frozen-train-arms, move "
+        f"{FROZEN_ARTIFACTS[1]} in the same session, and record the deviation in "
+        f"outputs/protocol_deviations.md.")
+
+
+def assert_contract_hash_unmoved(path, contract_hash: str, *, allow: bool = False) -> None:
+    """Refuse to overwrite a recorded training-contract hash with a different one.
+
+    Why this exists. ``train_arms.json`` and ``test_scoring.json`` both carry the hash of
+    the contract the sealed read was performed under, and
+    ``src.eval_models.assert_sealed_read_is_recorded`` fails the render the moment they
+    disagree. :func:`write_train_arms` rewrites the top-level hash from the CURRENT config
+    on every run, so training one new arm under a config whose contract hash is not the
+    recorded one silently makes every sealed figure and table unrenderable. Nothing warns,
+    and the damage shows up at the next render rather than at the run. That is the state
+    the repository is in right now, and by design rather than by drift: D44 records that
+    ``grad_accum_steps`` and ``num_workers`` were passed on the command line on every Colab
+    run and that the config never reproduced ``4b862b5ecb947314``.
+
+    So a run that would move the hash stops here instead, before any GPU time is spent.
+    The revision arms are meant to write their own hand-over file
+    (``--train-arms-out``); ``--allow-contract-change`` is the deliberate override, and it
+    is a protocol deviation.
+
+    This is the CONTENT half of the protection and it is not sufficient on its own: it is
+    silent when the config's hash happens to match the recorded one, which is exactly the
+    state the repository would land in if anyone edited the config to 4 and 2. That edit
+    moves a value inside the training contract and is a registrable deviation, not a
+    repair; see :func:`assert_frozen_write_is_deliberate`.
+    :func:`assert_frozen_write_is_deliberate` is the SHAPE half, and it refuses by default
+    whatever the hashes say.
+    """
+    p = Path(path)
+    if not p.exists():
+        return
+    prior = (read_json_retrying(p) or {}).get("training_contract_hash")
+    if not prior or prior == str(contract_hash) or allow:
+        return
+    raise AssertionError(
+        f"REFUSED: {p} records training_contract_hash {prior}, and this run would rewrite "
+        f"it to {contract_hash}. That hash is what "
+        f"src.eval_models.assert_sealed_read_is_recorded checks against "
+        f"test_scoring.json, so overwriting it makes every sealed-split figure and table "
+        f"refuse to render and the manuscript unrebuildable.\n"
+        f"  To train a revision arm without touching the frozen record, pass\n"
+        f"      --train-arms-out derived-data/cohort/train_arms_revision.json\n"
+        f"  To move the frozen record deliberately, pass --allow-contract-change and "
+        f"record it in outputs/protocol_deviations.md.")
+
+
 def write_train_arms(path: Path, *, summaries: list[dict], data: TrainingData,
-                     settings: TrainSettings, device, amp: bool) -> dict:
-    """The hand-over index src/eval_models.py reads. Per-patient arrays stay in the npz files."""
+                     settings: TrainSettings, device, amp: bool,
+                     allow_contract_change: bool = False,
+                     allow_frozen_overwrite: bool = False) -> dict:
+    """The hand-over index src/eval_models.py reads. Per-patient arrays stay in the npz files.
+
+    Two guards, in this order, because they fail for different reasons. The SHAPE guard
+    refuses to write a frozen filename at all unless the caller opted in; the CONTENT guard
+    refuses to move a recorded contract hash. Both live here rather than only in
+    :func:`main` so that a notebook, a subclass or a future module calling this function
+    directly meets the same wall the CLI does.
+    """
     path = Path(path)
+    assert_frozen_write_is_deliberate(path, allow=bool(allow_frozen_overwrite),
+                                      what="write_train_arms")
+    assert_contract_hash_unmoved(path, settings.contract_hash(),
+                                 allow=bool(allow_contract_change))
     doc = read_json_retrying(path) if path.exists() else {}
     arms = dict(doc.get("arms", {}))
     for s in summaries:
@@ -1805,7 +2265,8 @@ def run_smoke(data: TrainingData, settings: TrainSettings, device, amp: bool,
                             pretrained=True, view_emb_dim=settings.view_emb_dim,
                             base_hazard=base_hazard_from(tr),
                             head_init_scale=settings.head_init_scale,
-                            dropout=settings.dropout).to(device)
+                            dropout=settings.dropout,
+                            aggregator=settings.aggregator).to(device)
     loader = make_loader(tr, min(settings.batch_size, 8), shuffle=True, seed=settings.seeds[0],
                          num_workers=0)
     batch = to_device(next(iter(loader)), device)
@@ -1832,8 +2293,11 @@ def run_smoke(data: TrainingData, settings: TrainSettings, device, amp: bool,
     log.info("loss under the marginal-hazard model on the same batch = %.6f "
              "(the initialised head starts near this)", ref)
 
-    watched = ("head.3.weight",) + (("view_emb.weight", "pool.w.weight")
-                                    if net.use_image else ())
+    # `pool.w` only carries gradient under the attention aggregator; mean and max declare
+    # the same parameters for state-dict compatibility and never read them, so watching it
+    # under those would report a disconnected branch that is disconnected on purpose.
+    watched = ("head.3.weight",) + (("view_emb.weight",) if net.use_image else ()) + \
+              (("pool.w.weight",) if (net.use_image and net.aggregator == "attention") else ())
     grads = {n_: float(p.grad.abs().sum()) for n_, p in net.named_parameters()
              if p.grad is not None and n_.endswith(watched)}
     log.info("gradient reaches: %s", {k: f"{v:.3e}" for k, v in grads.items()})
@@ -1878,7 +2342,8 @@ def run_timing(data: TrainingData, settings: TrainSettings, device, amp: bool,
                                 pretrained=True, view_emb_dim=settings.view_emb_dim,
                                 base_hazard=base_hazard_from(tr),
                             head_init_scale=settings.head_init_scale,
-                            dropout=settings.dropout).to(device)
+                            dropout=settings.dropout,
+                            aggregator=settings.aggregator).to(device)
         opt = torch.optim.AdamW(param_groups(net, settings), lr=settings.lr,
                                 weight_decay=settings.weight_decay)
         loader = make_loader(tr, settings.micro_batch_size, shuffle=True, seed=settings.seeds[0],
@@ -2008,6 +2473,23 @@ def main(argv=None) -> int:                                  # noqa: C901 - one 
                          "torch, so on a 24 GB machine fewer can be faster")
     ap.add_argument("--force-retrain", action="store_true",
                     help="ignore existing checkpoints (records a protocol deviation)")
+    ap.add_argument("--train-arms-out", default=None,
+                    help="write the hand-over index somewhere other than "
+                         "derived-data/cohort/train_arms.json. REQUIRED in practice: that "
+                         "file records the single sealed read, so writing it is refused "
+                         "unless --overwrite-frozen-train-arms is also passed. For a "
+                         "revision arm use derived-data/cohort/train_arms_revision.json.")
+    ap.add_argument("--allow-contract-change", action="store_true",
+                    help="deliberately move the recorded training_contract_hash. This "
+                         "breaks src.eval_models.assert_sealed_read_is_recorded unless "
+                         "test_scoring.json is moved with it; record it as a deviation.")
+    ap.add_argument("--overwrite-frozen-train-arms", action="store_true",
+                    help="deliberately OVERWRITE derived-data/cohort/train_arms.json, which "
+                         "records the single sealed read. Refused without this flag, "
+                         "whatever the contract hashes say. Only correct when re-sealing "
+                         "after a full re-run of the ladder and a new sealed read that "
+                         "moves test_scoring.json in the same session. A protocol "
+                         "deviation; record it.")
     args = ap.parse_args(argv)
 
     cfg = load_config(args.config)
@@ -2026,6 +2508,9 @@ def main(argv=None) -> int:                                  # noqa: C901 - one 
              settings.batch_size, settings.micro_batch_size, settings.grad_accum_steps,
              settings.max_epochs, settings.patience, settings.lr, settings.weight_decay,
              settings.grad_clip_norm, settings.warmup_epochs)
+    log.info("architecture %s | set aggregator %s%s", settings.architecture, settings.aggregator,
+             "" if settings.aggregator == DEFAULT_AGGREGATOR else
+             " (EXPLORATORY, not the pre-specified attention pooling)")
     log.info("training contract hash %s", settings.contract_hash())
 
     seeds = ([int(s) for s in str(args.seeds).split(",")] if args.seeds else list(settings.seeds))
@@ -2056,6 +2541,28 @@ def main(argv=None) -> int:                                  # noqa: C901 - one 
         log.warning("--force-retrain is set: existing checkpoints are ignored. Record this in "
                     "outputs/protocol_deviations.md.")
 
+    # BEFORE a single epoch runs, not after: a run that would overwrite the sealed record,
+    # or that would move the recorded training-contract hash, makes the manuscript
+    # unrebuildable, and discovering that at the write step means the GPU time is already
+    # spent. The shape check comes first because it does not depend on the config being in
+    # any particular state, so it still holds if the config is ever moved to the 4 and 2
+    # every Colab run passed on the command line (a registrable deviation, not a repair).
+    arms_out = (Path(args.train_arms_out).expanduser() if args.train_arms_out
+                else data.cohort_dir / "train_arms.json")
+    assert_frozen_write_is_deliberate(arms_out, allow=args.overwrite_frozen_train_arms,
+                                      what=f"{MODULE} --arms {','.join(arms)}")
+    assert_contract_hash_unmoved(arms_out, settings.contract_hash(),
+                                 allow=args.allow_contract_change)
+    if args.overwrite_frozen_train_arms:
+        log.warning("--overwrite-frozen-train-arms is set: %s, the record of the single "
+                    "sealed read, WILL BE REPLACED by this run. Move %s in the same session "
+                    "or every sealed-split figure and table stops rendering, and record the "
+                    "deviation in outputs/protocol_deviations.md.",
+                    arms_out, FROZEN_ARTIFACTS[1])
+    if args.train_arms_out:
+        log.warning("hand-over index redirected to %s; %s is left untouched",
+                    arms_out, data.cohort_dir / "train_arms.json")
+
     summaries, history_rows = [], []
     for arm in arms:
         res = run_arm(arm, data=data, settings=settings, device=device, amp=amp, seeds=seeds,
@@ -2063,8 +2570,10 @@ def main(argv=None) -> int:                                  # noqa: C901 - one 
         summaries.append(res["summary"]); history_rows += res["history_rows"]
         write_history(settings.history_csv, history_rows)
         write_seed_variability(settings.seed_variability_csv, summaries)
-        write_train_arms(data.cohort_dir / "train_arms.json", summaries=summaries, data=data,
-                         settings=settings, device=device, amp=amp)
+        write_train_arms(arms_out, summaries=summaries, data=data,
+                         settings=settings, device=device, amp=amp,
+                         allow_contract_change=args.allow_contract_change,
+                         allow_frozen_overwrite=args.overwrite_frozen_train_arms)
 
     L = []; A = L.append
     A("")
@@ -2076,7 +2585,7 @@ def main(argv=None) -> int:                                  # noqa: C901 - one 
           f"-> ensemble {s['ensemble_val_nll']:.6f}  best epochs {s['best_epochs']}")
     A(f"  history            {settings.history_csv}")
     A(f"  seed variability   {settings.seed_variability_csv}")
-    A(f"  hand-over index    {data.cohort_dir / 'train_arms.json'}")
+    A(f"  hand-over index    {arms_out}")
     A("  the test split was not read")
     A("=" * 88)
     for line in L:

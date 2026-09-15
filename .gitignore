@@ -10,6 +10,17 @@ DICOMs/
 # Manuscript documents and anything that writes them.
 *.docx
 src/make_manuscript.py
+# The v7 tools that fill, apply and verify the manuscript text, plus their tests and make_manuscript's.
+src/apply_v7_to_docx.py
+src/fill_markers.py
+src/marker_registry.py
+src/verify_v7.py
+src/verify_v7_results.py
+tests/test_apply_v7_to_docx.py
+tests/test_fill_markers.py
+tests/test_make_manuscript.py
+tests/test_verify_v7.py
+tests/test_verify_v7_results.py
 
 # Patient-level artefacts that can reappear under otherwise-public directories.
 outputs/tables/image_transfer_manifest.csv

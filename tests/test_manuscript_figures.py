@@ -3239,15 +3239,25 @@ def test_every_forest_row_carries_the_denominator_it_rests_on(forest):
     assert perturb and all(r["n"] == mf.FOREST_OCCLUSION_N for r in perturb)
 
 
-def test_the_forest_marks_the_degenerate_control_and_nothing_else(forest):
+def test_the_forest_draws_no_degenerate_row_and_nothing_off_the_scale(forest):
+    """R2.2. The border-band-only control is WITHDRAWN, not drawn off scale and caveated.
+
+    It used to be the one row outside ``FOREST_XLIM``, drawn as an arrow at the axis edge
+    with -0.339 printed beside it, which is a leakage-shaped result on the page whatever
+    the caption said next to it. Two things are pinned here: no drawn row is degenerate,
+    and every drawn estimate is on the scale. ``render_figure3`` asserts the second one
+    against the panel it actually drew; this asserts it against the rows going in.
+    """
     _, b_rows = forest
-    deg = [r for r in b_rows if r.get("degenerate")]
-    assert len(deg) == 1
-    assert deg[0]["est"] == pytest.approx(-0.339, abs=5e-4)
-    assert deg[0]["shade"] is True
-    assert not (mf.FOREST_XLIM[0] <= deg[0]["est"] <= mf.FOREST_XLIM[1]), (
-        "the degenerate control is drawn off scale on purpose; inside the range it reads as "
-        "a leakage result forty times larger than any of them")
+    assert not [r for r in b_rows if r.get("degenerate")], (
+        "the degenerate flag went with the withdrawn control; nothing sets it any more")
+    drawn = [r for r in b_rows if "group" not in r]
+    assert drawn, "figure 3 panel B draws no rows at all"
+    for r in drawn:
+        assert mf.FOREST_XLIM[0] <= r["est"] <= mf.FOREST_XLIM[1], r["label"]
+    assert not [r for r in drawn if "degenerate input" in r["label"]
+                or "Band only" in r["label"]], (
+        "the border-band-only control is withdrawn under R2.2 and must not be drawn")
 
 
 def test_the_pipeline_check_block_is_shaded_and_named_as_one(forest, cfg):
@@ -3256,9 +3266,14 @@ def test_the_pipeline_check_block_is_shaded_and_named_as_one(forest, cfg):
     assert "Pipeline checks, NOT leakage tests" in heads
     shaded = [r for r in b_rows if r.get("shade")]
     assert len(shaded) == 1 + len(mf.FOREST_CONTROL_ROWS)   # the heading and its rows
+    assert len(mf.FOREST_CONTROL_ROWS) == 1, (
+        "one pipeline check survives, the re-zeroing one; the border-band-only control is "
+        "withdrawn under R2.2")
     cap = mf.figures(cfg, TEST)["figure3"]["caption"]
-    assert "are pipeline checks and not leakage tests" in cap
-    assert "says nothing about burned-in text" in cap
+    # SINGULAR. A caption reading "the two rows" over a block holding one is the tell that
+    # the row was deleted from the panel and left in the prose.
+    assert "The row in the shaded block is a pipeline check and not a leakage test." in cap
+    assert "pipeline checks and not leakage tests" not in cap
     assert "The evidence about text is the two widened bands and the" in cap
 
 
@@ -3335,18 +3350,30 @@ def test_a_drawn_anatomic_row_that_stops_crossing_zero_stops_the_render(cfg):
         mf._assert_occlusion_exceptions(bad)
 
 
-def test_the_forest_caption_states_the_degeneracy_counts_the_table_carries(cfg):
+def test_the_withdrawn_control_survives_in_the_table_and_in_no_caption(cfg):
+    """R2.2. Withdrawn from the paper, kept in the record of what was run.
+
+    The row is still in ``interp_occlusion.csv``, and it must be: deleting the artefact
+    would be deleting the evidence that a pre-specified control was run. What must be gone
+    is every place it reads as a RESULT, which is the panel, the caption and the table.
+    """
     occl = _table("interp_occlusion.csv")
     occl = occl[occl["arm"].astype(str) == mf.INTERP_ARM].set_index("condition")
-    assert int(occl.loc["keep_border_only", "n_max_tied_risk"]) == mf.FOREST_DEGENERATE_TIED
-    assert int(occl.loc["keep_border_only", "n_distinct_risk"]) == \
-        mf.FOREST_DEGENERATE_DISTINCT
+    assert "keep_border_only" in occl.index, (
+        "the withdrawn control stays in the occlusion table as the record that it was run")
     assert int(occl.loc["occlude_border", "n_identical_to_baseline"]) == \
         mf.FOREST_BORDER_IDENTICAL
     cap = mf.figures(cfg, TEST)["figure3"]["caption"]
-    for n in (mf.FOREST_DEGENERATE_TIED, mf.FOREST_DEGENERATE_DISTINCT,
-              mf.FOREST_BORDER_IDENTICAL, mf.FOREST_OCCLUSION_N, mf.FOREST_ABLATION_N):
+    for n in (mf.FOREST_BORDER_IDENTICAL, mf.FOREST_OCCLUSION_N, mf.FOREST_ABLATION_N):
         assert str(n) in cap
+    # The three anchors that left with the row. Each is a number the caption used to print
+    # about an input the pipeline had already zeroed.
+    for gone in ("676", "0.497", "59 distinct"):
+        assert gone not in cap, gone
+    assert "is not drawn and is withdrawn from the paper" in cap
+    assert not hasattr(mf, "FOREST_DEGENERATE_TIED")
+    assert not hasattr(mf, "FOREST_DEGENERATE_DISTINCT")
+    assert not hasattr(mf, "FOREST_DEGENERATE_AUROC")
 
 
 def test_the_forest_ablation_denominator_is_not_the_multi_view_stratum(cfg):
@@ -3431,7 +3458,12 @@ def test_the_uninformative_stratum_carries_its_event_count_on_the_caption(cfg):
     cap = mf.figures(cfg, TEST)["figure4"]["caption"]
     assert f"{mf.CAL_LOW_N} patients" in cap
     assert "uninformative cell rather than a demonstrated null" in cap
-    assert "post hoc" in cap and "D35" in cap
+    # R2.4. The deviation NUMBER leaves the caption, because a reader holding the paper
+    # cannot resolve "D35". The disclosure it carried stays, in words, and names the
+    # register so the numbered entry is still findable.
+    assert "post hoc on an already-read split and is reported as exploratory" in cap
+    assert "the deviation register carries it" in cap
+    assert not re.search(r"\bD\d+\b", cap), re.findall(r"\bD\d+\b", cap)
 
 
 def test_figure_four_refuses_a_moved_low_stratum(cfg, monkeypatch):

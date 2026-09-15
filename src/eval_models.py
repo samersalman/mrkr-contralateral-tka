@@ -96,8 +96,8 @@ partial, honest output after stage 1 and before stage 2 exists.
 ``derived-data/cohort/m0_clinical_model.json`` / ``m1_klg_model.json`` - the frozen Cox
 comparators, replayed from JSON (never refitted) onto the validation rows.
 
-Outputs (schemas pinned; ``src/make_manuscript.py`` consumes the first three)
-----------------------------------------------------------------------------
+Outputs (schemas pinned; the reporting layer consumes the first three)
+----------------------------------------------------------------------
 ``outputs/tables/val_metrics.csv``     one row per arm (``m0``, ``m1``, then the ladder)
 ``outputs/tables/val_comparisons.csv`` the primary contrast then each declared family
 ``outputs/tables/val_subgroups.csv``   the section-21 equity audit
@@ -110,7 +110,7 @@ consecutive runs are byte-identical.
 
 On ``--split test`` each of those paths is rewritten to its ``test_`` sibling by
 :func:`split_path`, which is the ONE implementation of that rewrite and is imported by
-``src/manuscript_figures.py`` and ``src/make_manuscript.py`` so the writer and both readers
+``src/manuscript_figures.py`` and the reporting layer so the writer and both readers
 cannot disagree about a filename.
 
 Run::
@@ -163,6 +163,7 @@ from src.train_model import (  # numeric primitives: imported, never reimplement
     FrozenContracts,
     apply_recalibration,
     assert_development_splits,
+    assert_not_frozen_artifact,
     build_clinical_design,
     harrell_c,
     ipcw_brier,
@@ -290,8 +291,8 @@ SEALED_READ_PERFORMED = "PERFORMED"        # the leading token score_test.py rec
 def assert_sealed_read_is_recorded(cfg: Config) -> str:
     """Refuse to report a sealed-split result unless the sealed read is on the record.
 
-    Called by the downstream render modules (``src/manuscript_figures.py``,
-    ``src/make_manuscript.py``) and ONLY when the split being rendered is the sealed one.
+    Called by the downstream render modules (``src/manuscript_figures.py`` and the
+    reporting layer) and ONLY when the split being rendered is the sealed one.
     Two facts are checked against the artefacts themselves rather than against any constant
     in this file:
 
@@ -1120,7 +1121,7 @@ def build_subgroups(cfg: Config, roster: Roster, scores: ArmScores | None,
     suppressed, and a fully suppressed table is a legitimate result rather than a failure.
     Second, a level that DOES clear the floor at this event count must hold nearly the whole
     split, so it repeats the all-patient estimate under a subgroup label instead of
-    contrasting one group with another; ``src/make_manuscript.py`` computes that caveat from
+    contrasting one group with another; the reporting layer computes that caveat from
     this frame and prints it beside any surviving estimate. Either way the table is reported
     plainly rather than filled with numbers nobody may interpret.
     """
@@ -1163,7 +1164,7 @@ def build_subgroups(cfg: Config, roster: Roster, scores: ArmScores | None,
         log.info("subgroup level %r / %r CLEARED the %d-event floor: %d events on %d patients, "
                  "%.1f%% of the %d this arm scored. At this event count that is the all-patient "
                  "estimate under a subgroup label rather than a group contrast, and "
-                 "src/make_manuscript.py prints that caveat beside it (protocol section 21).",
+                 "the reporting layer prints that caveat beside it (protocol section 21).",
                  str(r["subgroup"]), str(r["level"]), thresh, int(r["n_events"]),
                  int(r["n_patients"]), 100.0 * int(r["n_patients"]) / max(n_scored, 1), n_scored)
     return df
@@ -2470,8 +2471,8 @@ def split_path(cfg: Config, key: str, split: str) -> Path:
     """The ``model_eval`` output path named by ``key``, resolved for ``split``.
 
     THE one implementation of the sealed-read path rewrite. ``main`` derives every file it
-    writes from this function, and ``src/manuscript_figures.py`` and
-    ``src/make_manuscript.py`` import it to derive every file they read, so a writer and a
+    writes from this function, and ``src/manuscript_figures.py`` and the reporting
+    layer import it to derive every file they read, so a writer and a
     reader cannot disagree about a filename.
 
     Sealed-read outputs are written BESIDE the validation ones, never over them: the
@@ -2514,7 +2515,7 @@ def split_path(cfg: Config, key: str, split: str) -> Path:
 
 
 def metrics_columns(horizons: list[int]) -> list[str]:
-    """The pinned ``val_metrics.csv`` schema. ``src/make_manuscript.py`` reads these names
+    """The pinned ``val_metrics.csv`` schema. The reporting layer reads these names
     and ``src/manuscript_figures.py`` requires the ``arm`` column and ``auc_{h}[_lo|_hi]``."""
     cols = ["arm", "label", "n_patients", "n_events", "val_nll",
             "harrell_c", "harrell_c_lo", "harrell_c_hi", "uno_c", "uno_c_lo", "uno_c_hi"]
@@ -3012,10 +3013,301 @@ def main_v6(argv=None) -> int:
     return 0
 
 
+# =========================================================================== #
+# 11. THE V7 FUSION ABLATION - reviewer 1, comment 3                          #
+#                                                                              #
+# "Compare the attention aggregator against mean, max and concatenation."     #
+# Split by what each variant costs:                                            #
+#                                                                              #
+#   mean / max  an INFERENCE-TIME swap on the frozen ensemble. The three       #
+#               poolings share a state dict (src/train_model.py declares the   #
+#               same pool.* parameters on all three and mean/max never read    #
+#               them), so the same five checkpoints are re-scored under a      #
+#               different set aggregator. Nothing is retrained and nothing is  #
+#               fitted, which is what makes this the same class of post-hoc    #
+#               re-scoring as the view-withholding already reported under      #
+#               D35/D36 - and what lets it run on the already-read sealed      #
+#               split rather than requiring a second read.                     #
+#   concat      changes the head's input width, so it must be RETRAINED and is #
+#               reported on validation. src.train_model.load_pooled_state_dict #
+#               refuses it a frozen checkpoint by name. It is not run here.    #
+#                                                                              #
+# The caveat that has to travel with every row, not sit in a footnote: for a   #
+# patient with ONE crop every pooling function is the identity, so the         #
+# ablation is estimable only on the multi-view patients. That is a filter in   #
+# this code, not a sentence: :func:`multiview_pids` selects them and           #
+# :func:`run_fusion_ablation` asserts that the single-view patients' risks are #
+# bit-identical across poolings before it reports anything.                    #
+#                                                                              #
+# TWO ROSTERS, ON EVERY ROW. Supplementary Table S10 reports this swap twice,  #
+# and the two panels are the same re-scoring on two denominators:              #
+#                                                                              #
+#   Panel A  the WHOLE scored test roster - every patient the arm scores. The  #
+#            columns CARRYING _all are this roster; V7_FUSION_ALL_COLUMNS is   #
+#            the list of them and str.endswith("_all") is NOT - a suffix       #
+#            match drops delta_auroc_all_lo and delta_auroc_all_hi, whose      #
+#            _all is infixed. It is the roster Table 3 reports, which is why   #
+#            it is here at all, but it is DILUTED: the single-crop patients    #
+#            contribute an identical prediction under every pooling and so     #
+#            cannot move the contrast either way.                              #
+#   Panel B  the patients contributing two or more crops. The UNSUFFIXED       #
+#            columns - auroc_5y, delta_auroc, delta_auroc_lo/hi, p_boot and    #
+#            the risk-shift columns - are this roster, and have been since     #
+#            the first run; they were never whole-roster figures. This is the  #
+#            population in which the aggregator can differ at all.             #
+#                                                                              #
+# Both come off the same predictions, against the same attention baseline,     #
+# through the same :func:`interpretability.paired_auroc_delta` with the same   #
+# replicate count, so a Panel A number and a Panel B number differ by which    #
+# patients are in them and by nothing else.                                    #
+#                                                                              #
+#     python -m src.eval_models v7-fusion --shard-dir ... --ckpt-dir ...       #
+# =========================================================================== #
+V7_FUSION_SUBCOMMAND = "v7-fusion"
+V7_FUSION_BASENAMES = {"ablation": "v7_fusion_pooling_ablation.csv"}
+V7_FUSION_POOLINGS = ("attention", "mean", "max")
+V7_FUSION_ARMS = ("m3_image", "m4_fusion")
+
+#: Rides on every row. The denominator is the one thing a reader will get wrong, and
+#: there are now two of them, so the note names the columns belonging to each.
+V7_FUSION_NOTE = (
+    "POST HOC (D35/D36), on the frozen ensemble, with nothing retrained and nothing "
+    "refitted. Two limits belong with every number here. First, the encoder, the "
+    "projection and the head were all TRAINED under attention pooling, so an "
+    "inference-time swap measures how much the learned representation depends on "
+    "attention weighting; it does not estimate what a mean-pooled or max-pooled model "
+    "would have achieved had it been trained that way. Second, on a patient with a single "
+    "crop every pooling function is the identity, so the contrast is estimable only on "
+    "the patients who contribute two or more crops to this arm's view set. Every row "
+    "therefore reports the swap on TWO rosters and the columns say which is which. The "
+    "columns WITHOUT a suffix - auroc_5y, delta_auroc, delta_auroc_lo, delta_auroc_hi, "
+    "p_boot, and the mean_risk_5y / mean_delta_risk_5y / mean_abs_delta_risk_5y / "
+    "spearman_vs_attention risk-shift columns - are computed on the MULTI-VIEW patients "
+    "alone; n_patients_multiview is that denominator and n_events_multiview its event "
+    "count. The columns CARRYING _all - auroc_5y_all, delta_auroc_all, "
+    "delta_auroc_all_lo, delta_auroc_all_hi, p_boot_all, where on the two interval bounds "
+    "_all sits before the _lo / _hi rather than at the end - are the same contrast on the "
+    "WHOLE scored roster, denominator n_patients_scored and n_events_scored, and those "
+    "figures are diluted by the n_patients_single_view patients on whom every pooling is "
+    "the identity and who therefore contribute the same prediction to both arms of the "
+    "contrast. The two rosters come off the same predictions through the same paired "
+    "bootstrap with the same replicate count, so they differ by roster and by nothing "
+    "else. Concatenation is absent by construction: it changes the head's input width, so "
+    "it cannot re-use these checkpoints and is a retrain reported on validation.")
+
+#: The plainest name here is the NARROWER quantity, which is the single most misreadable
+#: thing in this table: ``auroc_5y`` and the four unsuffixed delta columns are the
+#: MULTI-VIEW figures (Table S10 Panel B), not the whole roster. Their whole-roster twins
+#: carry an explicit ``_all`` (Panel A) - which on the two interval bounds is INFIXED, so
+#: :data:`V7_FUSION_ALL_COLUMNS` below, never a suffix match, selects that block. The
+#: unsuffixed names are deliberately NOT renamed: a file written before the ``_all``
+#: block existed keeps meaning exactly what it meant, and the absence of the ``_all``
+#: columns is how a consumer tells such a file from a current one. The new columns are
+#: appended after the old ones for the same reason.
+V7_FUSION_COLUMNS = ["arm", "aggregator", "n_patients_scored", "n_patients_multiview",
+                     "n_patients_single_view", "pct_single_view", "n_events_multiview",
+                     # multi-view roster (Panel B): unsuffixed, computed on `multi` alone
+                     "auroc_5y", "delta_auroc", "delta_auroc_lo", "delta_auroc_hi",
+                     "p_boot", "mean_risk_5y", "mean_delta_risk_5y",
+                     "mean_abs_delta_risk_5y", "spearman_vs_attention",
+                     "max_abs_delta_risk_single_view",
+                     # whole scored roster (Panel A): appended, so every column above
+                     # keeps the position AND the meaning it had in the first run
+                     "n_events_scored", "auroc_5y_all", "delta_auroc_all",
+                     "delta_auroc_all_lo", "delta_auroc_all_hi", "p_boot_all",
+                     "note"]
+
+#: Panel A's whole-roster block, and THE way to select it. Downstream code must import
+#: this rather than string-match, because ``str.endswith("_all")`` is WRONG here: it
+#: returns three of these six (``auroc_5y_all``, ``delta_auroc_all``, ``p_boot_all``) and
+#: silently drops the two interval bounds, which are the numbers Table S10 Panel A quotes
+#: as its confidence interval. ``_all`` is INFIXED on those two - ``delta_auroc_all_lo`` /
+#: ``delta_auroc_all_hi`` - because the quantity is ``delta_auroc_all`` and ``_lo``/``_hi``
+#: are its bounds, exactly as ``delta_auroc`` carries ``delta_auroc_lo``/``delta_auroc_hi``
+#: on the other roster; renaming them to ``delta_auroc_lo_all`` would break that pattern.
+#: ``n_events_scored`` carries no ``_all`` at all and belongs here because it is Panel A's
+#: event denominator. This list is exactly what :data:`V7_FUSION_COLUMNS` gained over the
+#: pre-``_all`` 18-column header, in that order, and the tests assert that identity.
+V7_FUSION_ALL_COLUMNS = ["n_events_scored", "auroc_5y_all", "delta_auroc_all",
+                         "delta_auroc_all_lo", "delta_auroc_all_hi", "p_boot_all"]
+
+
+def multiview_pids(runner) -> tuple[np.ndarray, np.ndarray]:
+    """``(pids with >= 2 crops in this arm's view set, pids with exactly one)``.
+
+    Counted off the arm's own dataset rather than from a cohort table, because the number
+    that matters is how many crops THIS arm actually pools for a patient. The neighbouring
+    counts in ``interpretability.VIEW_ABLATION_NOTE`` are different quantities (the paired
+    denominator of the view ablation, the count of distinct views held, the pre-processing
+    view_set label) and none of them is this one.
+    """
+    from src.interpretability import IDENTITY
+
+    ds = runner.dataset(IDENTITY)
+    n = np.asarray([len(e) for e in ds.elems], dtype=int)
+    pids = np.asarray(ds.pids, dtype=object).astype("U")
+    return pids[n >= 2], pids[n < 2]
+
+
+def run_fusion_ablation(ctx, arms=V7_FUSION_ARMS, *, n_boot: int = 2000,
+                        poolings=V7_FUSION_POOLINGS) -> pd.DataFrame:
+    """Re-score each frozen multi-view arm under every pooling and pair the contrasts.
+
+    ``ctx`` is an ``src.interpretability.InterpContext``; build it with
+    ``interpretability.build_context``. Every condition, the attention baseline included,
+    goes through :meth:`ArmRunner.score`, so a difference between two rows cannot be a
+    difference of device, dtype or code path.
+
+    Each row carries the swap on BOTH of Supplementary Table S10's rosters. ``auroc_5y``
+    and the unsuffixed delta columns are the MULTI-VIEW figures (Panel B) - the plainest
+    name is the narrower quantity, and that is the easiest thing here to misread. Their
+    whole-roster twins are suffixed ``_all`` (Panel A) and are computed from the same
+    predictions, against the same unrestricted attention baseline, through the same
+    :func:`interpretability.paired_auroc_delta` with the same ``n_boot``, so the only
+    difference between a Panel A number and a Panel B number is who is in it.
+
+    Three guards, in this order:
+
+    1. the arm must actually pool something. A frontal-only arm is refused, because
+       swapping its aggregator is guaranteed to change nothing;
+    2. the single-view patients' risks must come back bit-identical under every pooling.
+       They must, and if they ever do not, the swap has changed more than the aggregator
+       and the table is wrong rather than surprising;
+    3. every unsuffixed AUROC and delta is computed on the multi-view patients alone and
+       every ``_all`` column on the unrestricted predictions. Neither is a mixture.
+    """
+    from src.interpretability import (IDENTITY, ipcw_auroc, paired_auroc_delta, restrict)
+    from src.train_model import with_aggregator
+
+    rows: list[dict] = []
+    for arm in arms:
+        runner = _arm_runner(ctx, arm)
+        views = list(runner.spec_views)
+        assert len(views) > 1, (
+            f"{arm} is trained on the single view {views}, so every pooling function is "
+            f"the identity for every one of its patients and the ablation is undefined")
+        multi, single = multiview_pids(runner)
+        assert multi.size, f"{arm} scores no patient with two or more crops"
+        ctx.log.info("%s: %d of %d scored patients contribute 2+ crops (%.1f%% contribute "
+                     "one, where every pooling is the identity)", arm, multi.size,
+                     multi.size + single.size,
+                     100.0 * single.size / max(multi.size + single.size, 1))
+
+        preds, worst_single = {}, {}
+        for agg in poolings:
+            nets = None if agg == "attention" else [with_aggregator(n, agg)
+                                                    for n in runner.nets]
+            preds[agg] = runner.score(IDENTITY, nets=nets, condition=agg)
+            ctx.log.info("  %s / %-9s n=%d AUROC %.4f [%.0f s]", arm, agg,
+                         preds[agg].pids.size, ipcw_auroc(preds[agg], ctx),
+                         preds[agg].seconds)
+
+        base = restrict(preds["attention"], multi)          # Panel B: guard 3
+        base_all = preds["attention"]                       # Panel A: nothing restricted
+        base_single = restrict(preds["attention"], single) if single.size else None
+        for agg, p in preds.items():
+            q = restrict(p, multi)
+            if base_single is not None:
+                d1 = float(np.abs(restrict(p, single).risk - base_single.risk).max())
+                assert d1 < 1e-9, (
+                    f"{arm}/{agg}: a single-crop patient's risk moved by {d1:.3e}. Every "
+                    f"pooling function is the identity on a one-element set, so the swap "
+                    f"changed something other than the aggregator")
+            else:
+                d1 = 0.0
+            worst_single[agg] = d1
+            # One replicate count for both rosters, so Panel A and Panel B differ by
+            # roster and never by code path. The attention row is its own baseline: a
+            # bootstrap of a delta that is identically zero would only manufacture an
+            # interval around it, so it is not drawn, exactly as before.
+            nb = 0 if agg == "attention" else n_boot
+            d = paired_auroc_delta(base, q, ctx, n_boot=nb)          # multi-view, Panel B
+            d_all = paired_auroc_delta(base_all, p, ctx, n_boot=nb)  # whole roster, Panel A
+            dr = q.risk - base.risk
+            rows.append({
+                "arm": arm, "aggregator": agg,
+                "n_patients_scored": int(p.pids.size),
+                "n_patients_multiview": int(multi.size),
+                "n_patients_single_view": int(single.size),
+                "pct_single_view": round(100.0 * single.size
+                                         / max(multi.size + single.size, 1), 1),
+                "n_events_multiview": int(q.event.sum()),
+                "auroc_5y": d["auc_condition"], "delta_auroc": d["delta_auc"],
+                "delta_auroc_lo": d["delta_lo"], "delta_auroc_hi": d["delta_hi"],
+                "p_boot": d["p_boot"], "mean_risk_5y": float(q.risk.mean()),
+                "mean_delta_risk_5y": float(dr.mean()),
+                "mean_abs_delta_risk_5y": float(np.abs(dr).mean()),
+                "spearman_vs_attention": float(
+                    pd.Series(q.risk).corr(pd.Series(base.risk), method="spearman")),
+                "max_abs_delta_risk_single_view": d1,
+                "n_events_scored": int(p.event.sum()),
+                "auroc_5y_all": d_all["auc_condition"],
+                "delta_auroc_all": d_all["delta_auc"],
+                "delta_auroc_all_lo": d_all["delta_lo"],
+                "delta_auroc_all_hi": d_all["delta_hi"],
+                "p_boot_all": d_all["p_boot"],
+                "note": V7_FUSION_NOTE})
+        del runner
+    return pd.DataFrame(rows, columns=V7_FUSION_COLUMNS)
+
+
+def _arm_runner(ctx, arm: str):
+    """Indirection so a test can stand in for the checkpoint-loading ArmRunner."""
+    from src.interpretability import ArmRunner
+
+    return ArmRunner(ctx, arm)
+
+
+def main_v7_fusion(argv=None) -> int:
+    """Colab entry point for R1.3. Writes exactly one table and nothing else."""
+    from src.interpretability import build_context
+
+    ap = argparse.ArgumentParser(
+        prog="python -m src.eval_models v7-fusion",
+        description="Fusion ablation (reviewer 1, comment 3): the frozen ensemble "
+                    "re-scored under mean and max pooling beside its attention baseline. "
+                    "Nothing is retrained; concatenation is a separate retrain on "
+                    "validation and is not run here.")
+    ap.add_argument("--config", default="config/feasibility.yaml")
+    ap.add_argument("--shard-dir", required=True)
+    ap.add_argument("--ckpt-dir", required=True)
+    ap.add_argument("--cache-dir", required=True)
+    ap.add_argument("--out-dir", default="outputs/interpretability")
+    ap.add_argument("--table-dir", default="outputs/tables")
+    ap.add_argument("--device", default=None, choices=["mps", "cpu", "cuda"])
+    ap.add_argument("--arms", default=",".join(V7_FUSION_ARMS))
+    ap.add_argument("--n-boot", type=int, default=2000)
+    args = ap.parse_args(argv)
+
+    ctx = build_context(args.config, Path(args.shard_dir), Path(args.ckpt_dir),
+                        Path(args.cache_dir), args.device, Path(args.out_dir),
+                        Path(args.table_dir))
+    assert_sealed_read_is_recorded(ctx.cfg)
+    ctx.log.warning("*** The fusion ablation is POST HOC on the already-read sealed test "
+                    "split (D35/D36). It retrains nothing and refits nothing; it re-scores "
+                    "the frozen ensemble under a different set aggregator. The encoder and "
+                    "head were trained under attention, and for a single-crop patient every "
+                    "pooling is the identity, so both caveats ride on every row. ***")
+    df = run_fusion_ablation(ctx, [a.strip() for a in args.arms.split(",") if a.strip()],
+                             n_boot=args.n_boot)
+    name = V7_FUSION_BASENAMES["ablation"]
+    assert name.startswith("v7_"), "this entry point may not write over a published table"
+    # Structural, not stylistic: train_arms.json and test_scoring.json carry the
+    # training-contract hash assert_sealed_read_is_recorded checks, so a write to either
+    # would make every sealed-split render refuse. The ablation writes one v7_ table.
+    out = assert_not_frozen_artifact(Path(args.table_dir) / name, what="the fusion ablation")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out, index=False)
+    ctx.log.info("wrote %s (%d rows)", out, len(df))
+    return 0
+
+
 if __name__ == "__main__":
     # A first positional token of "v6" selects the revision entry point. Anything else -
     # including no argument at all - runs main() exactly as before, so the published
     # rendering path is unchanged and cannot be reached by a v6 flag.
     if len(sys.argv) > 1 and sys.argv[1] == V6_SUBCOMMAND:
         raise SystemExit(main_v6(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] == V7_FUSION_SUBCOMMAND:
+        raise SystemExit(main_v7_fusion(sys.argv[2:]))
     raise SystemExit(main())

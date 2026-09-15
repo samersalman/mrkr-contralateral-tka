@@ -95,6 +95,7 @@ from src.train_model import (
     materialize_split,
     read_json_retrying,
     require_torch,
+    resolve_device,
     risk_at_horizon,
     risk_score,
     seed_everything,
@@ -260,7 +261,20 @@ def build_context(config: str, shard_dir: Path, ckpt_dir: Path, cache_dir: Path,
     if device_name:
         device = torch.device(device_name)
     else:
-        device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        # cuda -> mps -> cpu, via the same helper and the same
+        # model_image.local.device_preference order src/train_model.py resolves against.
+        # This used to be a local `mps if available else cpu` test, which predated any CUDA
+        # run of this module and had no failure mode that showed: on a Colab GPU runtime it
+        # selected the CPU silently, and the D35/D36 fusion ablation spent 8,380 s per
+        # pooling condition where a GPU takes minutes. Nothing warned, because a slow
+        # correct answer is still a correct answer. Registered as D45.
+        #
+        # The AMP flag resolve_device returns is discarded ON PURPOSE. This module scores
+        # in float32 with no autocast whatever the device, because a post-hoc re-score of
+        # the frozen ensemble has to be reproducible against the sealed read rather than
+        # fast, and the assert below keeps that promise honest.
+        device, _amp_not_used_here = resolve_device(settings.device_preference,
+                                                    settings.amp_devices)
     assert device.type != "cuda" or "cuda" in settings.amp_devices
     seed_everything(int(cfg["reproducibility"]["random_seed"]))
 

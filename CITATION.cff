@@ -1,11 +1,13 @@
 cff-version: 1.2.0
 title: >-
-  Analysis code for "Preoperative radiograph predicts contralateral knee
-  arthroplasty after unilateral total knee arthroplasty"
+  Analysis code for "Deep Learning Analysis of Routine Preoperative Knee
+  Radiographs for Five-Year Prediction of Contralateral Arthroplasty"
 message: If you use this software, please cite it using these metadata.
 type: software
 license: MIT
 repository-code: https://github.com/samersalman/mrkr-contralateral-tka
+version: 0.2.0
+date-released: "2026-09-15"
 abstract: >-
   Analysis pipeline for a study predicting contralateral knee arthroplasty
   within five years from the preoperative radiograph of the contralateral

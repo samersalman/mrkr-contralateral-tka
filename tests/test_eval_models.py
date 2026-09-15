@@ -3113,3 +3113,266 @@ def test_the_gap_at_the_retained_checkpoint_is_far_smaller_than_the_published_on
     assert len(image) == 4, "the four severe_overfit arms"
     assert (image["mean_gap_at_retained"] < image["mean_val_overfit_gap"]).all()
     assert image["mean_gap_at_retained"].max() < 0.06
+
+
+# =========================================================================== #
+# SECTION 11: THE R1.3 FUSION POOLING ABLATION, ON BOTH OF TABLE S10's ROSTERS #
+#                                                                              #
+# Supplementary Table S10 reports one re-scoring on two denominators: Panel A  #
+# the whole scored test roster, Panel B the patients contributing two or more  #
+# crops. The frame has to carry both, and the two must be the same computation #
+# and not merely two numbers that agree in tone - so the load-bearing test     #
+# here is the degenerate one: when every patient is multi-view the two rosters #
+# are the same roster, and the _all columns must then equal the unsuffixed     #
+# ones exactly, bootstrap interval included.                                   #
+#                                                                              #
+# `em._arm_runner` is the seam the driver was given for exactly this: these    #
+# tests stand a synthetic two-view arm in for the checkpoint-loading           #
+# ArmRunner, so nothing here needs a GPU, a shard or a .pt file. The           #
+# pooling classes themselves are src/train_model.py and tested beside it.      #
+# =========================================================================== #
+from types import SimpleNamespace as _NS                          # noqa: E402
+
+#: The column header of a file written before the whole-roster block was added - it is
+#: byte-for-byte the header of the Colab run of 2026-09-08. Pinned, not derived: the whole
+#: point of appending the `_all` columns rather than renaming anything is that this list
+#: keeps its order and its meaning, so an old file stays readable and a consumer can tell
+#: one from a new file by the absence of the `_all` columns.
+V7_FUSION_COLUMNS_BEFORE_THE_ALL_BLOCK = [
+    "arm", "aggregator", "n_patients_scored", "n_patients_multiview",
+    "n_patients_single_view", "pct_single_view", "n_events_multiview",
+    "auroc_5y", "delta_auroc", "delta_auroc_lo", "delta_auroc_hi", "p_boot",
+    "mean_risk_5y", "mean_delta_risk_5y", "mean_abs_delta_risk_5y",
+    "spearman_vs_attention", "max_abs_delta_risk_single_view", "note"]
+
+#: Panel A's block. IMPORTED, not retyped: a second copy here could drift from the
+#: producer's, and two lists that disagree about which columns Panel A is are exactly the
+#: failure this block exists to prevent. That the imported constant is the right list is
+#: not taken on trust either - test_the_note_names_both_rosters_and_keeps_both_caveats
+#: asserts it is precisely the set difference against the 18-column header above.
+V7_FUSION_ALL_COLUMNS = em.V7_FUSION_ALL_COLUMNS
+
+
+def _interp():
+    """``src.interpretability``, or a skip. It needs torch; this module does not."""
+    pytest.importorskip("torch")
+    return pytest.importorskip("src.interpretability")
+
+
+class _FusionArm:
+    """A synthetic two-view arm: ``n_multi`` patients hold two crops, ``n_single`` one.
+
+    ``score`` moves ONLY the multi-view patients' risks when the aggregator changes, which
+    is what the real swap does and what guard 2 of :func:`run_fusion_ablation` insists on;
+    ``breaks_single_view=True`` violates it on purpose so the guard can be shown to fire.
+    Every condition returns the same patients in the same row order, as ArmRunner does,
+    because ``paired_auroc_delta`` refuses a contrast whose two rosters are not identical.
+    """
+
+    spec_views = ["frontal", "lateral"]
+    nets: list = []          # empty, so `with_aggregator` is never asked for a real net
+
+    def __init__(self, n_multi: int, n_single: int, *, shift: float = 0.09,
+                 breaks_single_view: bool = False):
+        n = n_multi + n_single
+        self.n_multi, self.n_single = n_multi, n_single
+        self.pids = np.array([f"{300000 + i}" for i in range(n)], dtype="<U8")
+        self.is_multi = np.arange(n) < n_multi
+        self.event = ((np.arange(n) % 5) == 0).astype(int)          # 20%, in both groups
+        self.time = np.where(self.event == 1, 300.0 + 120.0 * (np.arange(n) % 12),
+                             np.where((np.arange(n) % 7) == 3, 800.0, 1826.0))
+        # deliberately imperfect: overlapping enough that AUROC is ~0.86 and not 1.0,
+        # so a roster change and a pooling swap can both actually move the number
+        self.risk = 0.20 + 0.15 * self.event + 0.004 * ((np.arange(n) * 37) % 71)
+        self.shift = float(shift)
+        self.breaks_single_view = bool(breaks_single_view)
+        self.scored: dict = {}
+
+    def dataset(self, op, views_allowed=None):
+        elems = [[(i, 0), (i, 1)] if m else [(i, 0)] for i, m in enumerate(self.is_multi)]
+        return _NS(pids=self.pids.astype(object), elems=elems)
+
+    def score(self, op, nets=None, condition=None):
+        ip = _interp()
+        risk = self.risk.copy()
+        cond = condition or op.name
+        i = np.arange(risk.size)
+        if cond != "attention":
+            movable = self.is_multi | self.breaks_single_view      # zero elsewhere
+            pattern = np.where((i % 2) == 0, 1.0, -1.0) if cond == "mean" else \
+                np.where((i % 3) == 0, -0.6, 0.6)
+            risk = risk + self.shift * pattern * movable
+        pred = ip.Prediction(condition=cond, arm="m3_image", pids=self.pids.copy(),
+                             hazards=np.zeros((risk.size, 3)), risk=risk,
+                             rank=risk.copy(), time=self.time.copy(),
+                             event=self.event.copy(), seconds=0.0)
+        self.scored[cond] = pred
+        return pred
+
+
+def _run_fusion(monkeypatch, arm: _FusionArm, *, n_boot: int = 64):
+    """The ablation on one synthetic arm, with its ctx cut down to what the driver reads."""
+    g_grid, g_vals = tm.reverse_km(arm.time, arm.event)
+    ctx = _NS(log=QUIET, contracts=_NS(g_grid=g_grid, g_vals=g_vals))
+    monkeypatch.setattr(em, "_arm_runner", lambda _ctx, _arm: arm)
+    return em.run_fusion_ablation(ctx, ["m3_image"], n_boot=n_boot), ctx
+
+
+def test_the_fusion_frame_carries_exactly_its_declared_columns_including_the_all_block(
+        monkeypatch):
+    df, _ctx = _run_fusion(monkeypatch, _FusionArm(40, 36))
+    assert list(df.columns) == em.V7_FUSION_COLUMNS, "the frame is the declared contract"
+    assert len(df) == 3, "one row per pooling"
+    for col in V7_FUSION_ALL_COLUMNS:
+        assert col in df.columns, f"{col} is Panel A's source and has no other"
+    # the old header survives unchanged: same names, same relative order, nothing renamed
+    old = V7_FUSION_COLUMNS_BEFORE_THE_ALL_BLOCK
+    assert em.V7_FUSION_COLUMNS[:len(old) - 1] == old[:-1], \
+        "every pre-existing column keeps its name AND its index"
+    assert em.V7_FUSION_COLUMNS[-1] == "note" and old[-1] == "note"
+    # the appended block IS the module constant downstream code selects Panel A with
+    assert [c for c in em.V7_FUSION_COLUMNS if c not in old] == em.V7_FUSION_ALL_COLUMNS
+
+
+def test_the_all_columns_equal_the_multiview_columns_when_every_patient_is_multiview(
+        monkeypatch):
+    """The strongest available proof that Panel A and Panel B are one computation on two
+    rosters: give them the SAME roster and the two must agree to the last bit, bootstrap
+    interval included. They can only do that by sharing the helper, the baseline, the
+    replicate count and the seed."""
+    df, _ctx = _run_fusion(monkeypatch, _FusionArm(70, 0))
+    assert (df["n_patients_single_view"] == 0).all()
+    for _, r in df.iterrows():
+        assert r["n_patients_scored"] == r["n_patients_multiview"]
+        assert r["n_events_scored"] == r["n_events_multiview"]
+        for a, b in [("auroc_5y_all", "auroc_5y"), ("delta_auroc_all", "delta_auroc"),
+                     ("delta_auroc_all_lo", "delta_auroc_lo"),
+                     ("delta_auroc_all_hi", "delta_auroc_hi"),
+                     ("p_boot_all", "p_boot")]:
+            if np.isnan(r[b]):
+                assert np.isnan(r[a]), (r["aggregator"], a)
+            else:
+                assert r[a] == r[b], (r["aggregator"], a, r[a], r[b])
+        assert r["delta_auroc"] != 0.0 or r["aggregator"] == "attention", \
+            "a swap that moved nothing would make the equality above vacuous"
+
+
+def test_the_all_auroc_is_the_whole_roster_and_the_unsuffixed_one_is_the_multiview_subset(
+        monkeypatch):
+    ip = _interp()
+    arm = _FusionArm(40, 36)
+    df, ctx = _run_fusion(monkeypatch, arm)
+    r = df.set_index("aggregator")
+    assert (df["n_patients_scored"] == 76).all() and (df["n_patients_multiview"] == 40).all()
+    assert (df["n_patients_scored"] > df["n_patients_multiview"]).all(), \
+        "the two rosters must actually differ or this test proves nothing"
+    assert (df["n_events_scored"] > df["n_events_multiview"]).all(), \
+        "the single-view patients carry events of their own; Panel A's denominator is bigger"
+    multi, _single = em.multiview_pids(arm)
+    for agg in ("attention", "mean", "max"):
+        whole = arm.scored[agg]
+        assert r.loc[agg, "auroc_5y_all"] == pytest.approx(
+            ip.ipcw_auroc(whole, ctx), abs=1e-12), f"{agg}: _all is the unrestricted AUROC"
+        assert r.loc[agg, "auroc_5y"] == pytest.approx(
+            ip.ipcw_auroc(ip.restrict(whole, multi), ctx), abs=1e-12), \
+            f"{agg}: the unsuffixed column is still the multi-view figure"
+    for agg in ("mean", "max"):
+        assert abs(r.loc[agg, "auroc_5y_all"] - r.loc[agg, "auroc_5y"]) > 1e-6, \
+            "diluting the roster with patients the swap cannot move changes the number"
+        assert abs(r.loc[agg, "delta_auroc_all"] - r.loc[agg, "delta_auroc"]) > 1e-6
+
+
+def test_the_attention_row_is_the_reference_on_both_rosters(monkeypatch):
+    df, _ctx = _run_fusion(monkeypatch, _FusionArm(40, 36))
+    ref = df[df["aggregator"] == "attention"].iloc[0]
+    assert ref["delta_auroc"] == 0.0 and ref["delta_auroc_all"] == 0.0, \
+        "attention is its own baseline on either roster"
+    for col in ("delta_auroc_lo", "delta_auroc_hi",
+                "delta_auroc_all_lo", "delta_auroc_all_hi"):
+        assert np.isnan(ref[col]), f"{col}: n_boot=0, so there is no interval to print"
+    assert ref["p_boot_all"] == ref["p_boot"], "and the same non-test on both rosters"
+    for _, r in df[df["aggregator"] != "attention"].iterrows():
+        for col in ("delta_auroc_lo", "delta_auroc_hi",
+                    "delta_auroc_all_lo", "delta_auroc_all_hi"):
+            assert np.isfinite(r[col]), f"{r['aggregator']}/{col} was bootstrapped"
+
+
+def test_the_note_names_both_rosters_and_keeps_both_caveats(monkeypatch):
+    df, _ctx = _run_fusion(monkeypatch, _FusionArm(40, 36))
+    assert (df["note"] == em.V7_FUSION_NOTE).all(), "the note rides on every row"
+    note = em.V7_FUSION_NOTE
+    # which columns are which roster
+    for phrase in ("MULTI-VIEW", "n_patients_multiview", "n_events_multiview",
+                   "WHOLE scored roster", "n_patients_scored", "n_events_scored"):
+        assert phrase in note, phrase
+    for col in ["auroc_5y", "delta_auroc", "delta_auroc_lo", "delta_auroc_hi",
+                "p_boot"] + V7_FUSION_ALL_COLUMNS[1:]:
+        assert col in note, f"{col} is not named in the note that rides with it"
+    # and the two caveats that were there before are still there
+    assert "TRAINED under attention" in note
+    assert "single crop every pooling function is the identity" in note
+    assert "diluted" in note, "Panel A's dilution by the single-crop patients"
+    assert "Concatenation is absent" in note
+
+    # ------------------------------------------------------------------------- #
+    # The note must not assert a property its own names violate.                 #
+    #                                                                            #
+    # It rides on every row of a published supplementary table, so a reader is    #
+    # entitled to act on it. It used to say the block was "suffixed _all", which  #
+    # is false of two of the five names it then lists: `_all` is INFIXED on       #
+    # delta_auroc_all_lo and delta_auroc_all_hi, because the quantity is          #
+    # delta_auroc_all and _lo/_hi are its bounds (the same shape as delta_auroc / #
+    # delta_auroc_lo / delta_auroc_hi on the other roster). A consumer who        #
+    # believed the claim and selected Panel A with str.endswith("_all") would get #
+    # three of five columns and silently lose BOTH confidence bounds - the two    #
+    # numbers Table S10 Panel A is most likely to be quoted for.                  #
+    # ------------------------------------------------------------------------- #
+    # one constant, defined once: it is exactly what V7_FUSION_COLUMNS gained.
+    before = V7_FUSION_COLUMNS_BEFORE_THE_ALL_BLOCK
+    assert em.V7_FUSION_ALL_COLUMNS == [c for c in em.V7_FUSION_COLUMNS if c not in before]
+    assert set(em.V7_FUSION_ALL_COLUMNS) == set(em.V7_FUSION_COLUMNS) - set(before)
+    # and it is NOT reproducible by suffix match, which is why it has to exist
+    by_suffix = [c for c in em.V7_FUSION_COLUMNS if c.endswith("_all")]
+    assert set(by_suffix) < set(em.V7_FUSION_ALL_COLUMNS)
+    assert sorted(set(em.V7_FUSION_ALL_COLUMNS) - set(by_suffix)) == [
+        "delta_auroc_all_hi", "delta_auroc_all_lo", "n_events_scored"], \
+        "str.endswith('_all') is not a selector for Panel A; V7_FUSION_ALL_COLUMNS is"
+    # so the clause that introduces those names must not tell a reader that it is
+    lead = note[:note.index("auroc_5y_all")]
+    intro = lead[lead.rindex("The columns"):]
+    for claim in ("suffix", "ending", "end in", "ends in", "endswith"):
+        assert claim not in intro, (
+            f"the note introduces the whole-roster block with {claim!r} - {intro!r} - "
+            f"which is FALSE of delta_auroc_all_lo and delta_auroc_all_hi, and a reader "
+            f"who acts on it loses both bounds of Panel A's confidence interval")
+
+
+def test_the_guard_that_a_single_crop_patient_cannot_move_still_fires(monkeypatch):
+    """Guard 2. Pooling is the identity on a one-element set, so if a single-view patient's
+    risk moves, the swap changed something other than the aggregator and every number in
+    the table - both rosters - is wrong rather than surprising."""
+    arm = _FusionArm(40, 36, breaks_single_view=True)
+    with pytest.raises(AssertionError, match="a single-crop patient's risk moved by"):
+        _run_fusion(monkeypatch, arm)
+
+
+def test_the_already_produced_colab_file_is_still_readable_under_the_new_column_names():
+    """The compatibility contract, against the real artefact. The file written on
+    2026-09-08 predates the whole-roster block; nothing in it was renamed or repurposed, so
+    it still parses, its columns still mean what this module now means by them, and the
+    absent `_all` columns are how a consumer knows it is the old one."""
+    path = _Path("outputs/manuscript/v6- resubmission/revision/v7-results/"
+                 "v7_fusion_pooling_ablation.csv")
+    if not path.exists():                                        # pragma: no cover
+        pytest.skip(f"{path} is absent")
+    old = pd.read_csv(path)
+    assert list(old.columns) == V7_FUSION_COLUMNS_BEFORE_THE_ALL_BLOCK
+    assert not [c for c in V7_FUSION_ALL_COLUMNS if c in old.columns], \
+        "an old file is exactly one whose _all columns are absent"
+    assert set(old.columns) <= set(em.V7_FUSION_COLUMNS), "no column of it was renamed"
+    # its auroc_5y is, and always was, the Panel B quantity: 373 of 740 patients
+    assert (old["n_patients_scored"] > old["n_patients_multiview"]).all()
+    assert (old["n_patients_scored"]
+            == old["n_patients_multiview"] + old["n_patients_single_view"]).all()
+    ref = old[old["aggregator"] == "attention"]
+    assert (ref["delta_auroc"] == 0.0).all() and ref["delta_auroc_lo"].isna().all()
